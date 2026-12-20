@@ -216,6 +216,10 @@ enum OdrtCmd {
         /// only take a creative white, and the creative whites D65/D75/D60 are searched).
         #[arg(long)]
         no_tone_tint: bool,
+        /// Don't refit away folds (places where neighbouring colours swap order) that the
+        /// fit leaves.
+        #[arg(long)]
+        no_fold_guard: bool,
         /// Also write the full fit report to this file.
         #[arg(long, short)]
         out: Option<PathBuf>,
@@ -490,13 +494,15 @@ fn print_match(m: &OpenDrtMatch) {
     }
     let s = &m.safety;
     println!(
-        "  {:<15} {} (finite/in range: {}, reversals: {}, roughness {:.4} vs stock {:.4})",
+        "  {:<15} {} (finite/in range: {}, reversals: {}, roughness {:.4} vs stock {:.4}, folds {} vs stock {})",
         "Safety",
         if s.ok() { "ok" } else { "CHECK" },
         s.finite_in_range,
         s.reversals.len(),
         s.roughness,
-        s.stock_roughness
+        s.stock_roughness,
+        s.folds,
+        s.stock_folds
     );
     for r in s.reversals.iter().take(5) {
         println!("  {:<15}   {}: luminance falls {:.1}% at {:+.2} stops", "", r.colour, r.drop_percent, r.at_stops);
@@ -685,6 +691,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             starts,
             no_auto_freeze,
             no_tone_tint,
+            no_fold_guard,
             out,
             json,
         } => {
@@ -704,6 +711,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 starts,
                 auto_freeze_brilliance: !no_auto_freeze,
                 tone_tint: !no_tone_tint,
+                fold_guard: !no_fold_guard,
                 ..MatchSettings::default()
             };
             let m = match_opendrt(&lut, lut.filename.clone(), input, output, &settings).map_err(|e| e.to_string())?;

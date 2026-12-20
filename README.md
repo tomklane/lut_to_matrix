@@ -233,7 +233,9 @@ after Creative White. The built DCTL has a Tone Tint menu (USE LOOK PRESET, Off,
 preset's tint) and a Tone Tint Amount slider, so a LUT's tint can go on any look and
 tonescale, or come off.
 The report compares the stock Standard look, the best unmodified preset and the fit, and
-runs safety checks (output range, luminance never falling as exposure rises, smoothness).
+runs safety checks (output range, luminance never falling as exposure rises, smoothness,
+no folds). A **fold** is a place where neighbouring colours swap order, which shows as an
+edge in a smooth gradient; any the fit leaves are refitted away (`--no-fold-guard` to skip).
 
 **Presets are yours and stay on your machine.** The app ships no LUT Match presets; each
 fit is saved as a JSON file in your preset library (`lutmatrix opendrt presets path`):

@@ -132,6 +132,7 @@
   );
   const scale = $derived(m ? Math.max(m.stock.mean, m.best_preset.mean, m.fitted.mean) * 1.05 : 1);
   const smoothOk = $derived(m ? m.safety.roughness <= 1.5 * m.safety.stock_roughness : true);
+  const foldsOk = $derived(m ? (m.safety.folds ?? 0) <= (m.safety.stock_folds ?? 0) : true);
 </script>
 
 {#if !app.lut}
@@ -296,6 +297,15 @@
               <div class="sub num">sharpest transition {fmt(m.safety.roughness, 3)} vs {fmt(m.safety.stock_roughness, 3)} for stock</div>
             </div>
           </div>
+          {#if m.safety.folds !== undefined}
+            <div class="row" class:bad={!foldsOk}>
+              <Icon name={foldsOk ? "check" : "warn"} />
+              <div class="label">
+                Neighbouring colours never swap order
+                <div class="sub num">{m.safety.folds} fold{m.safety.folds === 1 ? "" : "s"} vs {m.safety.stock_folds ?? 0} for stock</div>
+              </div>
+            </div>
+          {/if}
           {#each m.notes as n}
             <div class="row note"><Icon name="info" /><div class="label sub">{n}</div></div>
           {/each}
