@@ -939,8 +939,8 @@ mod tests {
             let x = m.try_inverse().unwrap() * (m * d65).component_mul(&Vec3::from(lg.map(|v| 2f64.powf(v as f64))));
             (x.x / x.sum(), x.y / x.sum())
         };
-        for j in 3..lutmatrix_opendrt::TONE_TINT_POINTS {
-            let (a, b) = (white(t.lg[j]), white(want.tone_tint.unwrap().lg[j]));
+        for (j, (got, known)) in t.lg.iter().zip(want.tone_tint.unwrap().lg).enumerate().skip(3) {
+            let (a, b) = (white(*got), white(known));
             assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.0015, "point {j}: {a:?} vs {b:?}");
         }
         let s = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
