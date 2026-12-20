@@ -6,6 +6,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-20
+
+### Fixed
+- **Hue Shaping made footage noisier**: in slightly coloured shadows and midtones a
+  pixel's hue and chroma jitter with camera noise, and the shaping's fade towards neutral
+  and its brightness-by-hue turned that jitter into brightness noise: up to 2.6× the LUT's
+  (95th percentile, 3.9× worst) on a print LUT. The fade towards neutral is now gentler
+  (half on at chroma 0.35, was 0.15) and the fit holds the noise near the LUT's (D53):
+  brightness 1.17× (worst 1.52×, about what the fit without Hue Shaping gives), colour
+  1.20×, for mean ΔE2000 1.57 (1.54 before, 2.15 without Hue Shaping). Refit presets made
+  with 0.14.0.
+
+### Added
+- **Noise limit** for Hue Shaping (Off / Normal / Strict; CLI `--hue-shape-noise`).
+- Noise check in the OpenDRT match report: the fit's brightness and colour noise against
+  the LUT's on low-chroma colours, with a note above 1.3×.
+
 ## [0.14.0] - 2026-12-20
 
 ### Added

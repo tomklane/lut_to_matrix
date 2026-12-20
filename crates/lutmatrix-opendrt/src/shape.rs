@@ -31,8 +31,10 @@ use serde::{Deserialize, Serialize};
 pub const HUE_SHAPE_K: usize = 3;
 /// Coefficients per band: a0, then (a_k, b_k) for k = 1…K.
 pub const HUE_SHAPE_NC: usize = 1 + 2 * HUE_SHAPE_K;
-/// Chroma (opponent plane, RGB ratios) where the hue-dependent parts are half on.
-pub const HUE_SHAPE_C0: f32 = 0.15;
+/// Chroma (opponent plane, RGB ratios) where the hue-dependent parts are half on. 0.35
+/// (0.15 in 0.14.0): a gentler fade turns less of the hue and chroma jitter of noise near
+/// neutral into brightness noise (DECISIONS.md D53).
+pub const HUE_SHAPE_C0: f32 = 0.35;
 /// The band blend's exponent, 2 / (3 ln 2).
 pub const HUE_SHAPE_BLEND_P: f32 = 0.961_796_7;
 /// The band blend's centre, in `tsn` (18 % gray).

@@ -932,3 +932,31 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   tables, `hue_shape` and `hue_shape_lum` mirror `HueShape::apply` operation for operation.
   Parity: 1950 cases (all looks incl. four LUT presets, three tonescales, five display
   encodings, both menus and amounts), identical to the port.
+
+## D53 — Hue Shaping noise limit (user report 2026-12-20: "too much noise")
+- **Cause, measured:** camera noise (per channel, camera-linear, photon noise ∝ √level
+  plus a floor) taken through the LUT and through the fit by central differences into
+  CIELAB, on 72 hues × 0–50 % chroma × −6…+2 stops. With 0.14.0's Hue Shaping the fit's
+  brightness noise was 2.60× the LUT's (95th percentile; 3.87× worst), in slightly coloured
+  colours (5–25 % chroma) from −5 to +2 stops; without Hue Shaping 1.36× (1.50×). Near
+  neutral, noise moves a pixel's hue and chroma a lot; where the fade w(c) climbs and the
+  brightness term w²·L(θ) varies with hue, that becomes brightness noise.
+- **Tried** (print LUT, mean ΔE2000 / brightness noise p95 / worst): no brightness term
+  1.84 / ~1.3×; noise penalty against max(LUT, plain fit) 1.52–1.55 / 1.35–1.36× (keeps the
+  plain fit's noise); against the LUT only, weight 20: 1.70 / 1.16× / 1.42×; gentler fade
+  c0 0.25 / 0.35 / 0.5 with weight 20: 1.68 / 1.57 / 1.60 and 1.15× / 1.17× / 1.17×, worst
+  1.53× / 1.52× / 1.63×. Kept: c0 = 0.35 with the LUT-only limit at weight 20. The no-fold
+  and order proofs (D52) don't depend on c0.
+- **Limit:** in the shaping fit and the fold guard's refits, extra residuals on 18 hues ×
+  5/10/20/35 % chroma (and neutral) × −6…+3 stops inside the LUT's domain:
+  20·k·max(0, ratio − 1.05) for brightness and half that for colour, the ratio being the
+  fit's noise over the LUT's; k = `hue_shape_noise` (0 off, 1 Normal, 2 Strict). Against the
+  LUT, not the plain fit, so the shaped fit is held to the LUT where the plain fit is
+  noisier. The camera noise scale hardly matters: only ratios to the LUT count.
+- **Report:** `noise` (brightness / colour ratio, 95th percentile and worst) for every
+  fit, on the finer grid above; a note above 1.3× brightness. Colour worst stays ~2.6–2.8×
+  in every variant, with or without Hue Shaping: deep-shadow neutrals, where OpenDRT's
+  own rendering is more colourful than the LUT's.
+- **Result** (print LUT): mean 1.57, p95 3.60, gray 0.33; brightness noise 1.17× (worst
+  1.52×), colour 1.20×; 0 folds; sharpest transition 0.144 (stock 0.150); renders as
+  smooth as 0.14.0.

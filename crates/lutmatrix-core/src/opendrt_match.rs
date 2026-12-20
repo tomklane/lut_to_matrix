@@ -73,6 +73,9 @@ pub struct MatchSettings {
     /// Add Hue Shaping (D52): per-hue chroma, hue and brightness on OpenDRT's RGB ratios,
     /// fitted after the look parameters, together with them, on a denser sample set.
     pub hue_shape: bool,
+    /// Keep Hue Shaping from adding noise (D53): 0 off; 1 (default) holds the fit's
+    /// brightness and colour noise near the LUT's on low-chroma colours from −6 to +3 stops.
+    pub hue_shape_noise: f64,
     /// Refit away any fold the fit leaves (D51).
     pub fold_guard: bool,
     /// Worker threads (0 = all cores).
@@ -93,6 +96,7 @@ impl Default for MatchSettings {
             auto_freeze_brilliance: true,
             tone_tint: true,
             hue_shape: true,
+            hue_shape_noise: 1.0,
             fold_guard: true,
             threads: 0,
         }
@@ -252,9 +256,67 @@ pub struct OpenDrtMatch {
     #[serde(default)]
     pub gray_axis_fitted: Vec<GrayPoint>,
     pub safety: Safety,
+    /// The fit's noise against the LUT's (D53); absent in older reports.
+    #[serde(default)]
+    pub noise: Option<NoiseReport>,
     pub notes: Vec<String>,
     pub seconds: f64,
 }
+
+/// How noisy the fitted OpenDRT renders camera noise compared with the LUT (D53): the
+/// ratio of the CIELAB response to the same camera noise, over 72 hues × 0–50 % chroma ×
+/// −6…+2 stops. Below 1: quieter than the LUT.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct NoiseReport {
+    /// Brightness (L*) noise ratio: 95th percentile and largest.
+    pub brightness_p95: f64,
+    pub brightness_max: f64,
+    /// Colour (a*, b*) noise ratio: 95th percentile and largest.
+    pub colour_p95: f64,
+    pub colour_max: f64,
+}
+
+/// Camera noise for the noise checks (D53), one sigma per channel in camera-linear light:
+/// photon noise growing with √level (0.00036 at 18 % gray) plus a floor of 0.0004. Only
+/// ratios to the LUT's response are used, and those hardly depend on the scale.
+fn camera_noise(x: f64) -> f64 {
+    0.002 * 0.18 * (x.max(0.0) / 0.18).sqrt() + 0.0004
+}
+
+/// The (brightness, colour) noise a transform `f` (camera-linear → CIELAB) gives camera
+/// noise at `cam`: central differences of ± one sigma per channel, summed in quadrature.
+fn noise_response(f: &dyn Fn(&Vec3) -> Vec3, cam: &Vec3) -> (f64, f64) {
+    let (mut vl, mut vc) = (0.0, 0.0);
+    for (k, x) in [cam.x, cam.y, cam.z].into_iter().enumerate() {
+        let s = camera_noise(x);
+        let (mut p, mut m) = (*cam, *cam);
+        p[k] += s;
+        m[k] -= s;
+        let d = (f(&p) - f(&m)) * 0.5;
+        vl += d.x * d.x;
+        vc += d.y * d.y + d.z * d.z;
+    }
+    (vl.sqrt(), vc.sqrt())
+}
+
+/// Camera-linear colours (inside the camera gamut) at the given chroma fractions of the
+/// camera limit, `hues` hues, and neutral, at each exposure.
+fn noise_points(ring_space: &InputSpace, output: &OutputSpace, to_cam: &Mat3, hues: usize, sats: &[f64], stops: &[i32]) -> Vec<Vec3> {
+    let mut v = Vec::new();
+    for s in stops {
+        let level = 0.18 * 2f64.powi(*s);
+        v.push(*to_cam * (whites::D65.to_xyz() * level));
+        let st = Settings { hues, saturations: sats.to_vec(), ring_limit: RingLimit::Camera, ..Settings::default() };
+        v.extend(hue_ring(&st, ring_space, output, level).into_iter().map(|(_, x)| *to_cam * x));
+    }
+    v.retain(|c| c.min() >= 0.0);
+    v
+}
+
+/// The noise limit's weight per unit of excess ratio, at `hue_shape_noise` = 1.
+const NOISE_WEIGHT: f64 = 20.0;
+/// Noise allowed above the LUT's before the limit pushes back.
+const NOISE_MARGIN: f64 = 1.05;
 
 struct Sample {
     di: [f32; 3],
@@ -779,6 +841,42 @@ pub fn match_opendrt(
         (b.1, b.2)
     };
 
+    // Noise (D53): the LUT's response to camera noise on low-chroma colours (where Hue
+    // Shaping's fade towards neutral can turn hue and chroma jitter into brightness and
+    // colour noise), and the same for a candidate.
+    let cam_to_xyz = input.rgb_to_xyz_d65();
+    let lab = |xyz: &Vec3| crate::difference::xyz_to_lab(xyz, &scorer.lab_white);
+    let lut_lab = |c: &Vec3| lab(&target(&input.encode(c)));
+    let drt_lab = |d: &OpenDrt, c: &Vec3| {
+        let o = d.apply(to_di(&(cam_to_xyz * *c)));
+        lab(&(disp * output.decode(&Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64))))
+    };
+    let in_lut = |c: &Vec3| lut.in_domain_rgb(&input.encode(c));
+    let noise_on = settings.hue_shape && settings.hue_shape_noise > 0.0;
+    let (noise_pts, noise_ref): (Vec<Vec3>, Vec<(f64, f64)>) = if noise_on {
+        let pts: Vec<Vec3> = noise_points(&ring_space, &output, &to_cam, 18, &[0.05, 0.1, 0.2, 0.35], &(-6..=3).collect::<Vec<_>>())
+            .into_iter()
+            .filter(|c| in_lut(c))
+            .collect();
+        let refs = pts.iter().map(|c| noise_response(&lut_lab, c)).collect();
+        (pts, refs)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let noise_w = NOISE_WEIGHT * settings.hue_shape_noise;
+    // Residuals: brightness noise above the margin, and colour noise at half weight.
+    let noise_resid = |c: &Config, r: &mut Vec<f64>| {
+        if c.hue_shape.is_none() || noise_pts.is_empty() {
+            return;
+        }
+        let d = OpenDrt::new(c);
+        for (p, (rl, rc)) in noise_pts.iter().zip(&noise_ref) {
+            let (l, ch) = noise_response(&|x| drt_lab(&d, x), p);
+            r.push(noise_w * (l / rl.max(1e-9) - NOISE_MARGIN).max(0.0));
+            r.push(0.5 * noise_w * (ch / rc.max(1e-9) - NOISE_MARGIN).max(0.0));
+        }
+    };
+
     // Hue Shaping (D52): from the plain fit, every look value and the shaping together, on
     // the denser set. Starts at no shaping, so it can only improve on the plain fit there.
     let dense = settings
@@ -793,10 +891,12 @@ pub fn match_opendrt(
         let sqrt_w: Vec<f64> = dp.samples.iter().map(|s| s.weight.sqrt()).collect();
         let reg = settings.regularization;
         let resid = |u: &[f64]| -> Vec<f64> {
-            let mut r: Vec<f64> = dp.errors(&tinted(vars.apply(&c0, u))).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+            let c = tinted(vars.apply(&c0, u));
+            let mut r: Vec<f64> = dp.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
             if reg > 0.0 {
                 r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
             }
+            noise_resid(&c, &mut r);
             r
         };
         let u = bounded_lm(u0.clone(), &resid, settings.max_iterations, dp.threads);
@@ -850,6 +950,7 @@ pub fn match_opendrt(
             let resid = |u: &[f64]| -> Vec<f64> {
                 let c = tinted(vars.apply(&c0, u));
                 let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+                noise_resid(&c, &mut r);
                 let d = OpenDrt::new(&c);
                 r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
                 r
@@ -935,6 +1036,40 @@ pub fn match_opendrt(
             GrayPoint::new(p.stops, &prob.display_xyz(o), &prob.output)
         })
         .collect();
+    // Noise report: every fit, on a finer grid than the limit's.
+    let noise = {
+        let pts: Vec<Vec3> = noise_points(&ring_space, &output, &to_cam, 72, &[0.05, 0.1, 0.2, 0.35, 0.5], &(-6..=2).collect::<Vec<_>>())
+            .into_iter()
+            .filter(|c| in_lut(c))
+            .collect();
+        let d = OpenDrt::new(&cfg);
+        let ratios: Vec<(f64, f64)> = pts
+            .iter()
+            .map(|c| {
+                let (ll, lc) = noise_response(&lut_lab, c);
+                let (l, ch) = noise_response(&|x| drt_lab(&d, x), c);
+                (if ll > 1e-6 { l / ll } else { f64::NAN }, if lc > 1e-6 { ch / lc } else { f64::NAN })
+            })
+            .collect();
+        let q = |mut v: Vec<f64>| -> (f64, f64) {
+            v.retain(|x| x.is_finite());
+            v.sort_by(|a, b| a.total_cmp(b));
+            if v.is_empty() {
+                return (f64::NAN, f64::NAN);
+            }
+            (v[((v.len() - 1) as f64 * 0.95) as usize], v[v.len() - 1])
+        };
+        let (bp, bm) = q(ratios.iter().map(|r| r.0).collect());
+        let (cp, cm) = q(ratios.iter().map(|r| r.1).collect());
+        (bp.is_finite() && cp.is_finite()).then_some(NoiseReport { brightness_p95: bp, brightness_max: bm, colour_p95: cp, colour_max: cm })
+    };
+    if let Some(n) = noise.filter(|n| n.brightness_p95 > 1.3) {
+        notes.push(format!(
+            "brightness noise up to {:.2}× the LUT's on low-chroma colours (95th percentile){}",
+            n.brightness_p95,
+            if cfg.hue_shape.is_some() { "; a higher Hue Shaping noise limit, or Hue Shaping off, lowers it" } else { "" }
+        ));
+    }
     Ok(OpenDrtMatch {
         lut_name,
         input,
@@ -951,6 +1086,7 @@ pub fn match_opendrt(
         gray_axis: axis.whole_stops(),
         gray_axis_fitted,
         safety,
+        noise,
         notes,
         seconds: t0.elapsed().as_secs_f64(),
     })
@@ -1146,6 +1282,9 @@ mod tests {
         assert!(m.fitted.mean <= m.best_preset.mean + 1e-6, "{:?}", m.fitted);
         assert!((m.config.grey_nits - 12.0).abs() < 0.05, "grey {}", m.config.grey_nits);
         assert!(m.safety.ok(), "{:?}", m.safety);
+        // The same transform renders noise as the "LUT" does.
+        let n = m.noise.expect("noise report");
+        assert!((0.9..1.1).contains(&n.brightness_p95) && (0.9..1.1).contains(&n.colour_p95), "{n:?}");
     }
 
     /// The same preset with a display tint that grows with level (a film-print-like
@@ -1305,5 +1444,7 @@ mod tests {
         assert!(got.in_bounds());
         assert!(m.fitted.mean < 0.5 * off.fitted.mean, "on {:?} off {:?}", m.fitted, off.fitted);
         assert!(m.safety.ok(), "{:?}", m.safety);
+        let n = m.noise.expect("noise report");
+        assert!(n.brightness_p95 < 1.3 && n.colour_p95 < 1.3, "{n:?}");
     }
 }
