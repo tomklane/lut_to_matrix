@@ -6,6 +6,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-20
+
+### Added
+- **Noise caps** (DECISIONS D55): the OpenDRT match's Noise setting gets *At most +20%*,
+  *At most +10%* and *No more than the LUT*: no colour of the noise check (3,000
+  low-chroma colours, −6 to +2 stops) gets more brightness noise than that against the
+  LUT. On a print LUT: worst brightness noise 1.20× / 1.10× / 1.00× of the LUT's for mean
+  ΔE2000 1.80 / 2.17 / 3.08 (1.57 with the default). They work with Hue Shaping off too;
+  fits take one to three minutes. If a cap can't be met without folding colours, the fit
+  keeps the closest and says so. CLI: `--noise-cap 1.2|1.1|1.0`.
+
+### Changed
+- Noise levels renamed in the app: Normal → **Balanced**, Strict → **Quieter**; the control
+  is now a menu with a description of each level.
+- The OpenDRT Match tab (and `opendrt fit`) **names presets like the batch** names a full
+  LUT: your stock names (e.g. `FilmLog_2393v2`), else the LUT's file name. Was "LUT Match
+  <file name>".
+
 ## [0.15.0] - 2026-12-20
 
 ### Added

@@ -233,6 +233,8 @@ export interface MatchSettings {
   hue_shape: boolean;
   /** Keep Hue Shaping from adding noise: 0 off, 1 default, 2 stricter. */
   hue_shape_noise: number;
+  /** Never let brightness noise exceed this many times the LUT's (1.2, 1.1, 1.0); null: no cap. */
+  noise_cap: number | null;
   /** Refit away folds (neighbouring colours swapping order) the fit leaves. */
   fold_guard: boolean;
   threads: number;
@@ -250,6 +252,7 @@ export const defaultMatchSettings: MatchSettings = {
   tone_tint: true,
   hue_shape: true,
   hue_shape_noise: 1,
+  noise_cap: null,
   fold_guard: true,
   threads: 0,
 };
