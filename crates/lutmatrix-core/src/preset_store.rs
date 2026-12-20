@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use lutmatrix_opendrt::writer::{sanitize_name, LutMatchPreset};
-use lutmatrix_opendrt::{Config, LookParams, ToneTint};
+use lutmatrix_opendrt::{Config, HueShape, LookParams, ToneTint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -60,6 +60,10 @@ pub struct StoredPreset {
     /// The preset's Tone Tint (D50); none for presets fitted before 0.13 or to a chart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone_tint: Option<ToneTint>,
+    /// The preset's Hue Shaping (D52); none for presets fitted before 0.14, with it off,
+    /// or to a chart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_shape: Option<HueShape>,
     /// The full fit report, when fitted by this app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<OpenDrtMatch>,
@@ -87,6 +91,7 @@ impl StoredPreset {
             look,
             grey_nits,
             tone_tint: None,
+            hue_shape: None,
             report: None,
             chart: None,
         })
@@ -107,6 +112,7 @@ impl StoredPreset {
         let default = format!("LUT Match {}", stem(&lut));
         let mut p = StoredPreset::new(name.unwrap_or(&default), &lut, m.config.look, m.config.grey_nits * m.config.grey_scale)?;
         p.tone_tint = m.config.tone_tint;
+        p.hue_shape = m.config.hue_shape;
         p.report = Some(m.clone());
         Ok(p)
     }
@@ -123,6 +129,7 @@ impl StoredPreset {
             grey_nits: self.grey_nits,
             source: self.source_lut.clone(),
             tone_tint: self.tone_tint,
+            hue_shape: self.hue_shape,
         }
     }
 }

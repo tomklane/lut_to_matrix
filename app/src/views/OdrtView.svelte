@@ -114,6 +114,7 @@
     Math.max(0.015, ...[...grayLut, ...(m?.gray_axis_fitted ?? [])].filter((p) => p.l >= VISIBLE_L).map((p) => p.duv)),
   );
   const tintOn = $derived(!!m?.config.tone_tint);
+  const shapeOn = $derived(!!m?.config.hue_shape);
 
   const bars = $derived(
     m
@@ -124,7 +125,7 @@
             label: "Fitted",
             sub: `grey ${fmt(m.config.grey_nits)} nits${m.frozen.length ? ` · frozen: ${m.frozen.join(", ")}` : ""}${
               tintOn ? " · with Tone Tint" : ""
-            }`,
+            }${shapeOn ? " · with Hue Shaping" : ""}`,
             s: m.fitted,
           },
         ]
@@ -190,6 +191,12 @@
           Tone Tint<div class="sub">Carry the LUT's gray tint at every level as its own menu in the DCTL, independent of look and tonescale</div>
         </div>
         <div class="value"><Toggle bind:checked={app.match.tone_tint} label="Tone Tint" /></div>
+      </div>
+      <div class="row">
+        <div class="label">
+          Hue Shaping<div class="sub">Follow the LUT's saturation and hue per hue, beyond OpenDRT's own controls; its own menu in the DCTL. Built so it can't fold or band colours</div>
+        </div>
+        <div class="value"><Toggle bind:checked={app.match.hue_shape} label="Hue Shaping" /></div>
       </div>
       <div class="row">
         <div class="label">Effort</div>

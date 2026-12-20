@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lutmatrix_opendrt::{
-    Config, DisplayGamut, Eotf, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
+    Config, DisplayGamut, Eotf, HueShape, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -347,7 +347,9 @@ fn lut_match_dctl_matches_port() {
     };
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
     let mut presets = Vec::new();
-    for (name, grey, tinted) in [("LUT Match One", 6.3f32, true), ("LUT Match Two", 14.7, false), ("LUT Match Three", 9.1, true)] {
+    for (name, grey, tinted, shaped) in
+        [("LUT Match One", 6.3f32, true, true), ("LUT Match Two", 14.7, false, false), ("LUT Match Three", 9.1, true, false), ("LUT Match Four", 8.0, false, true)]
+    {
         let mut a = LookParams::preset(rng.index(9)).unwrap().to_array();
         for (k, info) in LookParams::info().iter().enumerate() {
             let v = info.min + rng.next() * (info.max - info.min);
@@ -355,20 +357,26 @@ fn lut_match_dctl_matches_port() {
         }
         // A tint that changes with level (log2 cone gains up to ±0.15).
         let tone_tint = tinted.then(|| ToneTint { lg: std::array::from_fn(|_| std::array::from_fn(|_| 0.3 * rng.next() - 0.15)) });
-        presets.push(LutMatchPreset { name: name.into(), look: LookParams::from_array(&a), grey_nits: grey, source: "test".into(), tone_tint });
+        // Hue Shaping anywhere in its bounds.
+        let hue_shape = shaped.then(|| HueShape::from_vec(&HueShape::bounds().iter().map(|(lo, hi)| lo + rng.next() * (hi - lo)).collect::<Vec<_>>()));
+        presets.push(LutMatchPreset { name: name.into(), look: LookParams::from_array(&a), grey_nits: grey, source: "test".into(), tone_tint, hue_shape });
     }
     let tints: Vec<ToneTint> = presets.iter().filter_map(|p| p.tone_tint).collect();
+    let shapes: Vec<HueShape> = presets.iter().filter_map(|p| p.hue_shape).collect();
     let dctl = lut_match_dctl(&presets, "test build").unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("opendrt_lutmatch");
     std::fs::create_dir_all(&dir).unwrap();
     let (exe, _) = build_harness(&cxx, &dir, &dctl);
     let mut cases = Vec::new();
-    for look in 0..12 {
+    for look in 0..13 {
         for tonescale in [0, 4, 11] {
             for display_encoding in [0, 4, 5, 6, 9] {
                 for slider in [10.0f32, 7.0] {
                     // Tone Tint menu: USE LOOK PRESET, Off, each tint; amount 1 or 0.4.
-                    for (tt, amt) in [(0usize, 1.0f32), (1, 1.0), (2, 1.0), (3, 0.4)] {
+                    // Hue Shaping menu likewise (USE LOOK PRESET, Off, each shaping; amount 1 or 0.6).
+                    for (tt, amt, hs, hs_amt) in
+                        [(0usize, 1.0f32, 0usize, 1.0f32), (1, 1.0, 1, 1.0), (2, 1.0, 2, 1.0), (3, 0.4, 3, 0.6), (0, 1.0, 3, 1.0)]
+                    {
                         let p = Presets { look, tonescale, display_encoding, ..Presets::default() };
                         let mut case = if look < 9 {
                             preset_case(String::new(), p, |c| c.grey_nits = slider)
@@ -388,7 +396,17 @@ fn lut_match_dctl_matches_port() {
                         case.cfg.tone_tint_amount = amt;
                         case.cpp.push(("_tt".into(), tt as f64));
                         case.cpp.push(("_tt_amt".into(), amt as f64));
-                        case.name = format!("look {look} tonescale {tonescale} encoding {display_encoding} slider {slider} tint {tt} amount {amt}");
+                        match hs {
+                            0 => {}
+                            1 => case.cfg.hue_shape = None,
+                            k => case.cfg.hue_shape = Some(shapes[k - 2]),
+                        }
+                        case.cfg.hue_shape_amount = hs_amt;
+                        case.cpp.push(("_hs".into(), hs as f64));
+                        case.cpp.push(("_hs_amt".into(), hs_amt as f64));
+                        case.name = format!(
+                            "look {look} tonescale {tonescale} encoding {display_encoding} slider {slider} tint {tt} amount {amt} shaping {hs} amount {hs_amt}"
+                        );
                         cases.push(case);
                     }
                 }
@@ -403,6 +421,14 @@ fn lut_match_dctl_matches_port() {
         worst = worst.max(compare(&case.name, &case.cfg, inp, want, 2e-5));
     }
     eprintln!("LUT Match DCTL vs port: {} cases, worst relative difference {worst:.2e}", cases.len());
+    // The shaping is exercised: it changes the output of the shaped presets.
+    let p = Presets::default();
+    let (mut on, mut off) = (presets[0].config(&p, 10.0).unwrap(), presets[0].config(&p, 10.0).unwrap());
+    off.hue_shape = None;
+    on.tone_tint = None;
+    off.tone_tint = None;
+    let moved = input_set(&on).iter().filter(|i| OpenDrt::new(&on).apply(**i) != OpenDrt::new(&off).apply(**i)).count();
+    assert!(moved > 100, "{moved}");
 }
 
 #[derive(Serialize, Deserialize)]

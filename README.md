@@ -232,6 +232,12 @@ preset's **Tone Tint**: a white balance that follows the displayed level, applie
 after Creative White. The built DCTL has a Tone Tint menu (USE LOOK PRESET, Off, every
 preset's tint) and a Tone Tint Amount slider, so a LUT's tint can go on any look and
 tonescale, or come off.
+**Hue Shaping** (on by default, `--no-hue-shape` to skip) follows the LUT's saturation
+and hue per hue where OpenDRT's own controls can't: chroma, hue and brightness adjusted
+by smooth curves around the hue circle, faded out towards neutral, for shadows and
+highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
+hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
+Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
 The report compares the stock Standard look, the best unmodified preset and the fit, and
 runs safety checks (output range, luminance never falling as exposure rises, smoothness,
 no folds). A **fold** is a place where neighbouring colours swap order, which shows as an

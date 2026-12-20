@@ -204,6 +204,10 @@ export interface AppInfo {
 export interface ToneTint {
   lg: [number, number, number][];
 }
+/** Hue Shaping coefficients: c[band][i] = (S, H, L) (D52). */
+export interface HueShape {
+  c: [number, number, number][][];
+}
 export interface GrayPoint {
   stops: number;
   nits: number;
@@ -225,6 +229,8 @@ export interface MatchSettings {
   auto_freeze_brilliance: boolean;
   /** Carry the LUT's gray-axis tint as a Tone Tint (creative white then stays D65). */
   tone_tint: boolean;
+  /** Add Hue Shaping: per-hue chroma, hue and brightness, with its own menu in the DCTL. */
+  hue_shape: boolean;
   /** Refit away folds (neighbouring colours swapping order) the fit leaves. */
   fold_guard: boolean;
   threads: number;
@@ -240,6 +246,7 @@ export const defaultMatchSettings: MatchSettings = {
   creative_whites: [2, 1, 3],
   auto_freeze_brilliance: true,
   tone_tint: true,
+  hue_shape: true,
   fold_guard: true,
   threads: 0,
 };
@@ -256,7 +263,7 @@ export interface OpenDrtMatch {
   input: InputSpace;
   output: OutputSpace;
   metric: Metric;
-  config: { grey_nits: number; grey_scale: number; look: Record<string, number>; tone_tint?: ToneTint | null };
+  config: { grey_nits: number; grey_scale: number; look: Record<string, number>; tone_tint?: ToneTint | null; hue_shape?: HueShape | null };
   start: { look: number; tonescale: number; creative_white: number; description: string; score: number };
   stock: Score;
   best_preset: Score;

@@ -576,6 +576,13 @@ impl OpenDrt {
         // "RGB Ratios"
         rgb = rgb.map(|v| sdivf(v, tsn));
 
+        // Hue Shaping (added; not in stock OpenDRT, D52).
+        if let Some(hs) = cfg.hue_shape.as_ref() {
+            let (r, l) = hs.apply([rgb.x, rgb.y, rgb.z], tsn, cfg.hue_shape_amount);
+            rgb = f3(r[0], r[1], r[2]);
+            tsn *= l;
+        }
+
         let opp = opponent(rgb);
         let mut ach_d = hypotf2(opp.0, opp.1) / 2.0;
         // "Smooth ach_d, normalized so 1.0 doesn't change"
