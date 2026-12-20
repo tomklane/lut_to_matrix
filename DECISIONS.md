@@ -845,3 +845,39 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   load (the removed fields are ignored). Presets now store their Tone Tint; presets fitted
   before 0.13 have none.
 
+## D51 — Purity Compress Low floor and fold guard (2026-12-20)
+- **Purity Compress Low floor.** OpenDRT's Purity Compress Low is a softplus per channel
+  (`ptl_c/m/y` its width). At 0 the softplus is the identity and the final clamp clips a
+  negative channel hard: the colour's path gets a kink where it leaves the display gamut.
+  The fit was free to go to 0 and did (a print LUT, LogC3 → P3-D65 gamma 2.6: `ptl_m` 0,
+  `ptl_y` 0.03; with hue shaping `ptl_y` 0), giving transitions 1.4× sharper than any stock
+  look (second difference over a 33³ DI cube). The fit's lower bound for `ptl_c/m/y` is now
+  0.05 (`PTL_FLOOR`), the softest value any stock look uses; that alone takes the same
+  fit's sharpest transition from 0.211 to 0.118 (stock 0.148), and the refit with the floor
+  matches the LUT as well (held-out ΔE2000 2.33 vs 2.35).
+- **Folds.** A fold is a point where OpenDRT's Jacobian determinant changes sign:
+  neighbouring input colours swap order on the display, an edge in a smooth gradient.
+  Measure: det(J)/(‖J‖²_F/3)^{3/2} (1 for a uniform scale, scale-free), J by central
+  differences of ±0.004 in DI code (about 1/18 stop; small enough to be local, large enough
+  that f32 rounding is well below the differences). Points with an output channel within
+  0.2 % of 0 or 1 are skipped: flat by design there, and rounding decides the sign.
+  Grid: 180 hues × 50 chroma steps (to the camera gamut's edge, as the training ring) ×
+  −6…+6 stops, 117,000 points. Of the nine stock looks, eight have none at Rec.709 and
+  at P3-D65 gamma 2.6 (Base has 4 at Rec.709, none at P3); the check compares with the
+  fewest. The print-LUT fit had 433, in saturated reds and oranges from +2 to
+  +6 stops; resetting single parameters showed they come from the uneven brilliance
+  (`brl*`, `brlp_r`) and the rendering-space weights, not the clip.
+- **Fold guard** (on by default, `fold_guard`, CLI `--no-fold-guard`): after the fit, if
+  the scan finds a fold, every point below a margin of 0.002, with its ±2 hue and chroma
+  neighbours, joins a penalty set; everything is refitted with the penalty
+  400·max(0, 0.002 − measure) per point added to the residuals; up to four rounds until the
+  scan is clean. The refit uses a Jacobian step of 0.01 of each slider's range: the
+  penalty is too rough at the usual 0.002 for the optimiser to make progress. Starting only
+  on a real fold keeps fits that are fine as they were (a stock preset as the LUT is still
+  found exactly).
+- **Safety:** `folds` and `stock_folds` (fewest of the stock looks at the same display);
+  `ok()` needs folds ≤ stock_folds, and a note says how many. The chart's OpenDRT preset
+  gets the check and the floor, not the guard.
+- Tests: the floor is the softest stock value and the fit can't go below it; the measure
+  is positive through the stock look and finds the folds of a look with that uneven
+  brilliance; that look as the LUT: 1872 folds without the guard, 0 with it.

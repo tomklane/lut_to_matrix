@@ -383,6 +383,7 @@
 
   const odrtScale = $derived(o ? Math.max(o.before.mean, o.after.mean) * 1.05 : 1);
   const odrtSmooth = $derived(o ? o.safety.roughness <= 1.5 * o.safety.stock_roughness : true);
+  const odrtFolds = $derived(o ? (o.safety.folds ?? 0) <= (o.safety.stock_folds ?? 0) : true);
   const unused = $derived(a ? a.patches.filter((p) => !p.used) : []);
   const tps = $derived(app.chart.fit.model === "tps");
   const hasTps = $derived(app.chart.fit.model === "tps" || app.chart.fit.model === "matrix_tps");
@@ -1072,6 +1073,7 @@
               <span class:bad={!o.safety.finite_in_range}><Icon name={o.safety.finite_in_range ? "check" : "warn"} size={13} /> in range</span>
               <span class:bad={o.safety.reversals.length > 0}><Icon name={o.safety.reversals.length ? "warn" : "check"} size={13} /> brightness rises with exposure</span>
               <span class:bad={!odrtSmooth}><Icon name={odrtSmooth ? "check" : "warn"} size={13} /> smooth</span>
+              <span class:bad={!odrtFolds}><Icon name={odrtFolds ? "check" : "warn"} size={13} /> no folds</span>
             </div>
             {#each o.notes as n}<div class="small muted"><Icon name="info" size={13} /> {n}</div>{/each}
             <div class="saverow">

@@ -225,6 +225,8 @@ export interface MatchSettings {
   auto_freeze_brilliance: boolean;
   /** Carry the LUT's gray-axis tint as a Tone Tint (creative white then stays D65). */
   tone_tint: boolean;
+  /** Refit away folds (neighbouring colours swapping order) the fit leaves. */
+  fold_guard: boolean;
   threads: number;
 }
 export const defaultMatchSettings: MatchSettings = {
@@ -238,6 +240,7 @@ export const defaultMatchSettings: MatchSettings = {
   creative_whites: [2, 1, 3],
   auto_freeze_brilliance: true,
   tone_tint: true,
+  fold_guard: true,
   threads: 0,
 };
 export interface Score {
@@ -270,6 +273,9 @@ export interface OpenDrtMatch {
     reversals: { colour: string; at_stops: number; drop_percent: number }[];
     roughness: number;
     stock_roughness: number;
+    /** Folds on the fold scan grid, and the fewest for a stock look (absent in older reports). */
+    folds?: number;
+    stock_folds?: number;
   };
   notes: string[];
   seconds: number;
@@ -659,7 +665,7 @@ export interface OdrtChartFit {
   swatch_before: [number, number, number][];
   swatch_after: [number, number, number][];
   frozen: string[];
-  safety: { finite_in_range: boolean; reversals: { colour: string; at_stops: number; drop_percent: number }[]; roughness: number; stock_roughness: number };
+  safety: { finite_in_range: boolean; reversals: { colour: string; at_stops: number; drop_percent: number }[]; roughness: number; stock_roughness: number; folds?: number; stock_folds?: number };
   notes: string[];
   seconds: number;
 }

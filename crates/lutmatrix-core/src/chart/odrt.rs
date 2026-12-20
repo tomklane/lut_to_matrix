@@ -238,6 +238,13 @@ pub fn fit_opendrt_chart(a: &ChartAnalysis, s: &OdrtChartSettings) -> Result<Odr
             safety.roughness, safety.stock_roughness
         ));
     }
+    if safety.folds > safety.stock_folds {
+        notes.push(format!(
+            "{} fold(s): places where neighbouring colours swap order (a visible edge in \
+             gradients), against {} for the stock looks",
+            safety.folds, safety.stock_folds
+        ));
+    }
     let mut before_cfg = base;
     before_cfg.grey_nits = cfg0.grey_nits;
     let before = score(&before_cfg);

@@ -6,6 +6,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-20
+
+### Fixed
+- OpenDRT LUT Match could set **Purity Compress Low** (`ptl_c/m/y`) to 0, which turns
+  OpenDRT's soft roll-off into a hard clip at zero: saturated colours leaving the display
+  gamut got a sharp edge in gradients (transitions up to 1.4× sharper than any stock
+  look). Fits now keep at least 0.05, the softest stock value (DECISIONS D51).
+- OpenDRT LUT Match could leave **folds** in bright saturated colours, places where
+  neighbouring colours swap order (seen in a real print-LUT fit: 433 points in saturated
+  reds and oranges at +2 to +6 stops, from uneven brilliance). The fit now scans 117,000
+  colours (180 hues × 50 chroma steps to the camera gamut's edge × −6…+6 stops) and refits
+  any folds away (D51). CLI: `--no-fold-guard`.
+
+### Added
+- Safety check "neighbouring colours never swap order": the fit's folds against the
+  fewest for a stock look, in the OpenDRT match report, the chart's OpenDRT preset, the
+  CLI and the app.
+
 ## [0.13.0] - 2026-12-19
 
 ### Added

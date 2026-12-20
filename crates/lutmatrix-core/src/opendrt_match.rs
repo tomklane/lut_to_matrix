@@ -70,6 +70,8 @@ pub struct MatchSettings {
     /// Carry the LUT's gray-axis tint as a Tone Tint (D50). Creative white is then D65
     /// (the tint holds the LUT's white too) and `creative_whites` is not searched.
     pub tone_tint: bool,
+    /// Refit away any fold the fit leaves (D51).
+    pub fold_guard: bool,
     /// Worker threads (0 = all cores).
     pub threads: usize,
 }
@@ -87,6 +89,7 @@ impl Default for MatchSettings {
             creative_whites: vec![2, 1, 3],
             auto_freeze_brilliance: true,
             tone_tint: true,
+            fold_guard: true,
             threads: 0,
         }
     }
@@ -128,6 +131,72 @@ pub struct Reversal {
     pub drop_percent: f64,
 }
 
+/// Where folds are looked for: hues × chroma (fractions of the camera gamut's limit,
+/// weighted to the gamut edge and near neutral, where they happen) × exposures.
+pub fn fold_grid(ring_space: &InputSpace, output: &OutputSpace, hues: usize, sats: &[f64], stops: &[f64]) -> Vec<[f32; 3]> {
+    let mut out = Vec::new();
+    for s in stops {
+        let st = Settings { hues, saturations: sats.to_vec(), ring_limit: RingLimit::Camera, ..Settings::default() };
+        out.extend(hue_ring(&st, ring_space, output, 0.18 * 2f64.powf(*s)).into_iter().map(|(_, x)| to_di(&x)));
+    }
+    out
+}
+
+/// Normalised Jacobian determinant of OpenDRT at input `p` (DI): det(J) / (‖J‖²_F/3)^{3/2},
+/// 1 for a uniform scale, ≤ 0 where neighbouring colours fold over (swap order). Central
+/// differences. None where a channel is within 0.2 % of a clip limit (flat there by design,
+/// and f32 rounding decides the sign of a near-zero determinant) or not finite.
+pub fn fold_measure(drt: &OpenDrt, p: [f32; 3]) -> Option<f64> {
+    let o = drt.apply(p);
+    if o.iter().any(|v| !v.is_finite() || *v <= 0.002 || *v >= 0.998) {
+        return None;
+    }
+    // 4e-3 in DI code (≈ 1/18 stop): local, and large enough that f32 rounding stays
+    // well below the differences.
+    let h = 4e-3f32;
+    // Rows of the transposed Jacobian (one per input channel); the determinant and the
+    // Frobenius norm are the same.
+    let j: [[f64; 3]; 3] = std::array::from_fn(|k| {
+        let (mut q, mut r) = (p, p);
+        q[k] += h;
+        r[k] -= h;
+        let (a, b) = (drt.apply(q), drt.apply(r));
+        std::array::from_fn(|c| ((a[c] - b[c]) / (2.0 * h)) as f64)
+    });
+    let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
+        + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
+    let f2: f64 = j.iter().flatten().map(|v| v * v).sum();
+    (f2 > 0.0 && det.is_finite()).then(|| det / (f2 / 3.0).powf(1.5))
+}
+
+/// The fold scan grid (safety check and fold guard): 180 hues × 50 chroma steps to the
+/// camera gamut's edge × −6…+6 stops.
+const FOLD_HUES: usize = 180;
+const FOLD_SATS: usize = 50;
+fn fold_scan_grid(ring_space: &InputSpace, output: &OutputSpace) -> Vec<[f32; 3]> {
+    fold_grid(
+        ring_space,
+        output,
+        FOLD_HUES,
+        &(1..=FOLD_SATS).map(|k| k as f64 / FOLD_SATS as f64).collect::<Vec<_>>(),
+        &(-6..=6).map(|s| s as f64).collect::<Vec<_>>(),
+    )
+}
+
+/// Indices of `grid` whose normalised determinant is below `margin`.
+fn fold_scan(cfg: &Config, grid: &[[f32; 3]], margin: f64, threads: usize) -> Vec<usize> {
+    let d = OpenDrt::new(cfg);
+    let flags = parallel_map(&(0..grid.len()).collect::<Vec<_>>(), threads, |&i| fold_measure(&d, grid[i]).is_some_and(|v| v < margin));
+    flags.iter().enumerate().filter(|(_, f)| **f).map(|(i, _)| i).collect()
+}
+
+/// The fold guard pushes the determinant at least this far above 0.
+const FOLD_MARGIN: f64 = 2e-3;
+/// Penalty per unit of normalised determinant below the margin (ΔE units).
+const FOLD_WEIGHT: f64 = 400.0;
+/// Fold guard rounds (scan, add folds to the penalty set, refit).
+const FOLD_ROUNDS: usize = 4;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Safety {
     /// Every output over a 17³ input cube (−0.05…1.05) is finite and within 0–1.
@@ -138,11 +207,18 @@ pub struct Safety {
     pub roughness: f64,
     /// The same, largest over the stock looks.
     pub stock_roughness: f64,
+    /// Folds (normalised Jacobian determinant ≤ 0) on a 180 hues × 50 chroma × 13
+    /// exposures grid inside the camera gamut, outside clipped areas.
+    #[serde(default)]
+    pub folds: usize,
+    /// The same, fewest over the stock looks (with the same display).
+    #[serde(default)]
+    pub stock_folds: usize,
 }
 
 impl Safety {
     pub fn ok(&self) -> bool {
-        self.finite_in_range && self.reversals.is_empty() && self.roughness <= 1.5 * self.stock_roughness
+        self.finite_in_range && self.reversals.is_empty() && self.roughness <= 1.5 * self.stock_roughness && self.folds <= self.stock_folds
     }
 }
 
@@ -365,6 +441,17 @@ pub(crate) struct Vars {
     pub(crate) grey: bool,
 }
 
+/// The softest Purity Compress Low (`ptl_c/m/y`) of the stock looks. Below it the softplus
+/// turns into a hard clip at zero: a colour leaving the display gamut gets a kink (a visible
+/// edge in gradients of saturated colour), so fits keep at least this much (D51).
+pub const PTL_FLOOR: f32 = 0.05;
+
+/// A look parameter's lower bound in the fit.
+fn fit_min(i: usize) -> f32 {
+    let p = &LookParams::info()[i];
+    if matches!(p.name, "ptl_c" | "ptl_m" | "ptl_y") { p.min.max(PTL_FLOOR) } else { p.min }
+}
+
 impl Vars {
     pub(crate) fn new(freeze: &[String]) -> Vars {
         let frozen = |name: &str| freeze.iter().any(|f| name.starts_with(f.as_str()));
@@ -383,7 +470,7 @@ impl Vars {
         let mut u: Vec<f64> = self
             .look_idx
             .iter()
-            .map(|&i| ((a[i] - info[i].min) as f64 / (info[i].max - info[i].min) as f64).clamp(0.0, 1.0))
+            .map(|&i| ((a[i] - fit_min(i)) as f64 / (info[i].max - fit_min(i)) as f64).clamp(0.0, 1.0))
             .collect();
         if self.grey {
             u.push(((cfg.grey_nits as f64 - GREY_MIN) / (GREY_MAX - GREY_MIN)).clamp(0.0, 1.0));
@@ -396,7 +483,7 @@ impl Vars {
         let mut a = cfg.look.to_array();
         let info = LookParams::info();
         for (k, &i) in self.look_idx.iter().enumerate() {
-            a[i] = (info[i].min as f64 + u[k] * (info[i].max - info[i].min) as f64) as f32;
+            a[i] = (fit_min(i) as f64 + u[k] * (info[i].max - fit_min(i)) as f64) as f32;
         }
         cfg.look = LookParams::from_array(&a);
         if self.grey {
@@ -410,6 +497,11 @@ impl Vars {
 /// parallel), variables pinned at a bound by the gradient left out of the step, steps
 /// projected onto the box.
 pub(crate) fn bounded_lm(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), max_iter: usize, threads: usize) -> Vec<f64> {
+    bounded_lm_h(u0, resid, max_iter, threads, 2e-3)
+}
+
+/// [`bounded_lm`] with Jacobian step `step` (in [0, 1] units).
+pub(crate) fn bounded_lm_h(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), max_iter: usize, threads: usize, step: f64) -> Vec<f64> {
     let n = u0.len();
     let mut u = u0;
     let mut r = resid(&u);
@@ -426,7 +518,7 @@ pub(crate) fn bounded_lm(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + Syn
                 sc.spawn(move || {
                     for (j, col) in out.iter_mut().enumerate() {
                         let k = ci * chunk + j;
-                        let h = if u[k] + 2e-3 > 1.0 { -2e-3 } else { 2e-3 };
+                        let h = if u[k] + step > 1.0 { -step } else { step };
                         let mut up = u.clone();
                         up[k] += h;
                         let rp = resid(&up);
@@ -580,6 +672,7 @@ pub fn match_opendrt(
     }
 
     let prob = Problem { samples, output, scorer, threads: nthreads };
+    let fold_grid_pts = fold_scan_grid(&ring_space, &output);
 
     // 1. Preset search.
     let whites = if tint_on { vec![2] } else { settings.creative_whites.clone() };
@@ -640,8 +733,56 @@ pub fn match_opendrt(
         (b.1, b.2)
     };
 
+    // Fold guard (D51): when the fold scan finds a fold, every point below the margin,
+    // with its hue and chroma neighbours, joins a penalty set and everything is refitted
+    // with the penalty; repeat until the scan is clean.
+    let fold_fix = |cfg0: Config, freeze: &[String]| -> Config {
+        if !settings.fold_guard {
+            return cfg0;
+        }
+        let p = &prob;
+        let vars = Vars::new(freeze);
+        let sqrt_w: Vec<f64> = p.samples.iter().map(|s| s.weight.sqrt()).collect();
+        let mut set: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut cfg = cfg0;
+        let per_exposure = FOLD_HUES * FOLD_SATS;
+        for _ in 0..FOLD_ROUNDS {
+            // Only a real fold starts (or continues) the guard; the margin then keeps the
+            // refit from stopping right at the edge.
+            if fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).is_empty() {
+                break;
+            }
+            let bad = fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN, p.threads);
+            for i in bad {
+                let (e, rest) = (i / per_exposure, i % per_exposure);
+                let (h, s) = ((rest / FOLD_SATS) as i64, (rest % FOLD_SATS) as i64);
+                for dh in -2..=2i64 {
+                    for ds in -2..=2i64 {
+                        let (h2, s2) = ((h + dh).rem_euclid(FOLD_HUES as i64), s + ds);
+                        if (0..FOLD_SATS as i64).contains(&s2) {
+                            set.insert(e * per_exposure + h2 as usize * FOLD_SATS + s2 as usize);
+                        }
+                    }
+                }
+            }
+            let pts: Vec<[f32; 3]> = set.iter().map(|&i| fold_grid_pts[i]).collect();
+            let c0 = cfg;
+            let resid = |u: &[f64]| -> Vec<f64> {
+                let c = tinted(vars.apply(&c0, u));
+                let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+                let d = OpenDrt::new(&c);
+                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| FOLD_WEIGHT * (FOLD_MARGIN - v).max(0.0))));
+                r
+            };
+            let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), p.threads, 1e-2);
+            cfg = tinted(vars.apply(&c0, &u));
+        }
+        cfg
+    };
+
     let mut frozen = settings.freeze.clone();
     let (mut cfg, mut start) = fit(&frozen);
+    cfg = fold_fix(cfg, &frozen);
     let mut safety = safety_checks(&cfg, &ring_space, &output);
     if !safety.reversals.is_empty() && settings.auto_freeze_brilliance && !frozen.iter().any(|f| f == "brl") {
         notes.push(format!(
@@ -650,6 +791,7 @@ pub fn match_opendrt(
         ));
         frozen.push("brl".into());
         (cfg, start) = fit(&frozen);
+        cfg = fold_fix(cfg, &frozen);
         safety = safety_checks(&cfg, &ring_space, &output);
     }
     if !safety.reversals.is_empty() {
@@ -664,6 +806,13 @@ pub fn match_opendrt(
              usually bright saturated colours beyond the LUT's data. Check in Resolve, or refit \
              with regularisation / frozen modules",
             safety.roughness, safety.stock_roughness
+        ));
+    }
+    if safety.folds > safety.stock_folds {
+        notes.push(format!(
+            "{} fold(s): places where neighbouring colours swap order (a visible edge in \
+             gradients), against {} for the stock looks",
+            safety.folds, safety.stock_folds
         ));
     }
 
@@ -827,11 +976,23 @@ pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &Outp
     let stock_roughness = (0..LOOK_PRESET_LABELS.len())
         .map(|l| roughness(&preset_config(cfg, l, 0, 2, cfg.grey_nits), ring_space, 33))
         .fold(0.0, f64::max);
+    let grid = fold_scan_grid(ring_space, output);
+    let folds = |c: &Config| fold_scan(c, &grid, 0.0, threads(0)).len();
+    let stock_folds = (0..LOOK_PRESET_LABELS.len())
+        .map(|l| {
+            let mut c = preset_config(cfg, l, 0, 2, cfg.grey_nits);
+            c.tone_tint = None;
+            folds(&c)
+        })
+        .min()
+        .unwrap_or(0);
     Safety {
         finite_in_range,
         reversals: exposure_reversals(cfg, ring_space, output),
         roughness: roughness(cfg, ring_space, 33),
         stock_roughness,
+        folds: folds(cfg),
+        stock_folds,
     }
 }
 
@@ -946,5 +1107,65 @@ mod tests {
         let s = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
         assert!(m.fitted.mean < 0.3 && m.fitted.gray_mean < 0.2, "{:?}", m.fitted);
+    }
+
+    /// Fits never take Purity Compress Low below the softest stock value.
+    #[test]
+    fn fits_keep_purity_compress_low_soft() {
+        let base = Config::from_presets(&Presets::default()).unwrap();
+        let vars = Vars::new(&[]);
+        let cfg = vars.apply(&base, &vec![0.0; vars.to_unit(&base).len()]);
+        assert!(cfg.look.ptl_c >= PTL_FLOOR && cfg.look.ptl_m >= PTL_FLOOR && cfg.look.ptl_y >= PTL_FLOOR);
+        let stock_min = (0..LOOK_PRESET_LABELS.len())
+            .map(|l| {
+                let c = preset_config(&base, l, 0, 2, 10.0);
+                c.look.ptl_c.min(c.look.ptl_m).min(c.look.ptl_y)
+            })
+            .fold(f32::MAX, f32::min);
+        assert_eq!(stock_min, PTL_FLOOR, "the floor is the softest stock value");
+        // Round trip through the unit box.
+        let back = vars.apply(&base, &vars.to_unit(&base));
+        assert!((back.look.ptl_m - base.look.ptl_m).abs() < 1e-6);
+    }
+
+    /// A Standard-look variant with strong, uneven brilliance: folds bright saturated
+    /// colours (found in a real fit before the fold guard).
+    fn folding_config(display: usize) -> Config {
+        let mut c = Config::from_presets(&Presets { display_encoding: display, ..Presets::default() }).unwrap();
+        let l = &mut c.look;
+        (l.brl, l.brl_r, l.brl_g, l.brl_b) = (-3.15, 0.06, -3.2, 2.0);
+        (l.brlp, l.brlp_r, l.brlp_g, l.brlp_b) = (-0.97, -3.0, 0.0, 0.0);
+        c
+    }
+
+    /// The fold measure: 1 for a uniform scale, positive through the stock look, and it
+    /// finds the folds of a folding config.
+    #[test]
+    fn fold_scan_finds_folds() {
+        let space = InputSpace::new(CameraSpaceId::ArriLogC3Awg3);
+        let grid = fold_scan_grid(&space, &rec709());
+        let stock = Config::from_presets(&Presets::default()).unwrap();
+        let mid = fold_measure(&OpenDrt::new(&stock), to_di(&(whites::D65.to_xyz() * 0.18))).unwrap();
+        assert!(mid > 0.1 && mid <= 1.0 + 1e-9, "{mid}");
+        assert_eq!(fold_scan(&stock, &grid, 0.0, 0).len(), 0);
+        assert!(fold_scan(&folding_config(0), &grid, 0.0, 0).len() > 50);
+    }
+
+    /// A "LUT" that folds: the fit follows it, and the fold guard refits the folds away.
+    #[test]
+    fn fold_guard_removes_folds() {
+        let drt = OpenDrt::new(&folding_config(0));
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let on = MatchSettings { max_iterations: 20, starts: 1, auto_freeze_brilliance: false, ..MatchSettings::default() };
+        let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { fold_guard: false, ..on.clone() }).unwrap();
+        let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
+        eprintln!("off folds {} mean {:.3}; on folds {} mean {:.3}", off.safety.folds, off.fitted.mean, m.safety.folds, m.fitted.mean);
+        assert!(off.safety.folds > m.safety.folds);
+        assert!(m.safety.folds <= m.safety.stock_folds, "{:?}", m.safety);
+        assert!(m.fitted.mean < off.fitted.mean + 0.5, "the guard costs little: {:?} vs {:?}", m.fitted, off.fitted);
     }
 }
