@@ -4,12 +4,12 @@
 //! multiply-add) and its library calls (`powf(2, x)` stays a `powf`, `_exp10f` is
 //! `powf(10, x)`), so results match a C/CUDA build of the DCTL to rounding.
 //! Literals are copied digit for digit. Comments in quotes are from the DCTL.
-#![allow(clippy::excessive_precision, clippy::approx_constant)]
+#![allow(clippy::excessive_precision, clippy::approx_constant, clippy::manual_clamp)] // max/min as fmaxf/fminf in the DCTL
 
 use std::f32::consts::PI;
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Sub};
 
-use crate::params::{Config, DisplayGamut, Eotf, InputGamut, InputOetf, LookParams};
+use crate::params::{Config, DisplayGamut, Eotf, InputGamut, InputOetf, LookParams, ToneTint, TONE_TINT_LO, TONE_TINT_POINTS};
 use crate::tables::*;
 use crate::M3;
 
@@ -299,8 +299,71 @@ fn hue_offset(h: f32, o: f32) -> f32 {
     (h - o + PI) % (2.0 * PI) - PI
 }
 
-/// Display gamut and creative whitepoint conversion (`display_gamut_whitepoint`).
-fn display_gamut_whitepoint(rgb: F3, tsn: f32, cwp_lm: f32, display_gamut: DisplayGamut, cwp: i32) -> F3 {
+/// Bradford cone response matrix (Lam 1985, as in CIE 160:2004 / colour-science
+/// `CAT_BRADFORD`), and its inverse (computed in f64). Used by Tone Tint only.
+pub(crate) const MATRIX_BRADFORD: M3 = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+pub(crate) const MATRIX_BRADFORD_INV: M3 = [
+    [0.9869929054667121, -0.1470542564209901, 0.15996265166373122],
+    [0.43230526972339445, 0.5183602715367774, 0.049291228212855594],
+    [-0.008528664575177328, 0.04004282165408486, 0.96848669578755],
+];
+
+/// One Catmull-Rom segment (`tt_cr` in the written DCTL).
+fn tt_cr(p0: f32, p1: f32, p2: f32, p3: f32, f: f32) -> f32 {
+    let f2 = f * f;
+    let f3 = f2 * f;
+    0.5 * (2.0 * p1 + (p2 - p0) * f + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * f3)
+}
+
+/// Tone Tint on XYZ at level `tsn` (`tone_tint` in the written DCTL).
+fn tone_tint(xyz: F3, tsn: f32, t: &ToneTint, amt: f32) -> F3 {
+    let last = (TONE_TINT_POINTS - 1) as f32;
+    let mut x = tsn.max(1e-10).log2() - TONE_TINT_LO;
+    x = x.max(0.0).min(last);
+    let mut i = x as i32;
+    if i > TONE_TINT_POINTS as i32 - 2 {
+        i = TONE_TINT_POINTS as i32 - 2;
+    }
+    let f = x - i as f32;
+    let at = |k: i32| t.lg[k.clamp(0, TONE_TINT_POINTS as i32 - 1) as usize];
+    let (p0, p1, p2, p3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+    let lg = f3(
+        tt_cr(p0[0], p1[0], p2[0], p3[0], f) * amt,
+        tt_cr(p0[1], p1[1], p2[1], p3[1], f) * amt,
+        tt_cr(p0[2], p1[2], p2[2], p3[2], f) * amt,
+    );
+    let lms = vdot(&MATRIX_BRADFORD, xyz);
+    let lms = f3(lms.x * 2.0f32.powf(lg.x), lms.y * 2.0f32.powf(lg.y), lms.z * 2.0f32.powf(lg.z));
+    vdot(&MATRIX_BRADFORD_INV, lms)
+}
+
+/// Tone Tint's peak normalisation (`tone_tint_norm` in the written DCTL): the tint's
+/// white at the top of the curve, in the display gamut, scaled so that no channel exceeds
+/// 1, blended in by level like OpenDRT's own creative-white normalisation.
+fn tone_tint_norm(tsn: f32, t: &ToneTint, amt: f32, display_gamut: DisplayGamut) -> f32 {
+    let mut w = vdot(&MATRIX_P3D65_TO_XYZ, f3(1.0, 1.0, 1.0));
+    w = tone_tint(w, 1.0, t, amt);
+    w = match display_gamut {
+        DisplayGamut::Rec709 => vdot(&MATRIX_XYZ_TO_REC709, w),
+        DisplayGamut::Xyz => vdot(&MATRIX_CAT_D65_TO_DCI, w),
+        _ => vdot(&MATRIX_XYZ_TO_P3D65, w),
+    };
+    let m = w.x.max(w.y.max(w.z));
+    let n = if m > 1.0 { 1.0 / m } else { 1.0 };
+    let k = tsn.max(0.0).min(1.0);
+    n * k + 1.0 - k
+}
+
+/// Display gamut and creative whitepoint conversion (`display_gamut_whitepoint`), with
+/// Tone Tint after the creative white when given.
+fn display_gamut_whitepoint(
+    rgb: F3,
+    tsn: f32,
+    cwp_lm: f32,
+    display_gamut: DisplayGamut,
+    cwp: i32,
+    tint: Option<(&ToneTint, f32)>,
+) -> F3 {
     use DisplayGamut as G;
     // "First, convert from P3D65 to XYZ D65"
     let mut rgb = vdot(&MATRIX_P3D65_TO_XYZ, rgb);
@@ -342,6 +405,11 @@ fn display_gamut_whitepoint(rgb: F3, tsn: f32, cwp_lm: f32, display_gamut: Displ
     // "Mix between Creative Whitepoint and "neutral" axis with Creative White Range control."
     rgb = rgb * cwp_f + cwp_neutral * (1.0 - cwp_f);
 
+    // Tone Tint (added; not in stock OpenDRT).
+    if let Some((t, amt)) = tint {
+        rgb = tone_tint(rgb, tsn, t, amt);
+    }
+
     rgb = match display_gamut {
         G::Rec709 => vdot(&MATRIX_XYZ_TO_REC709, rgb),
         G::Xyz => vdot(&MATRIX_CAT_D65_TO_DCI, rgb),
@@ -378,6 +446,9 @@ fn display_gamut_whitepoint(rgb: F3, tsn: f32, cwp_lm: f32, display_gamut: Displ
     };
     // "only normalize values affected by range control"
     rgb *= cwp_norm * cwp_f + 1.0 - cwp_f;
+    if let Some((t, amt)) = tint {
+        rgb *= tone_tint_norm(tsn, t, amt, display_gamut);
+    }
     rgb
 }
 
@@ -469,6 +540,18 @@ impl OpenDrt {
     /// Transform one pixel (input encoded per `config().in_oetf` / `in_gamut`) to display
     /// code values.
     pub fn apply(&self, input: [f32; 3]) -> [f32; 3] {
+        self.run(input, &mut 0.0)
+    }
+
+    /// The level Tone Tint and Creative White Range are keyed on (`tsn_const`) for one
+    /// pixel.
+    pub fn tone_key(&self, input: [f32; 3]) -> f32 {
+        let mut k = 0.0;
+        self.run(input, &mut k);
+        k
+    }
+
+    fn run(&self, input: [f32; 3], key: &mut f32) -> [f32; 3] {
         let p = &self.p;
         let cfg = &self.cfg;
         let mut rgb = f3(input[0], input[1], input[2]);
@@ -545,6 +628,7 @@ impl OpenDrt {
         let tsn_pt = compress_hyperbolic_power(tsn, self.ts_s1, self.ts_p);
         let tsn_const = compress_hyperbolic_power(tsn, self.s_lp100, self.ts_p);
         tsn = compress_hyperbolic_power(tsn, self.ts_s, self.ts_p);
+        *key = tsn_const;
 
         // "Hue Contrast R"
         if on(p.hc_enable) {
@@ -615,7 +699,14 @@ impl OpenDrt {
         rgb = f3(sat_l * p.rs_sa - rgb.x, sat_l * p.rs_sa - rgb.y, sat_l * p.rs_sa - rgb.z) / (p.rs_sa - 1.0);
 
         // "Convert to final display gamut and set whitepoint"
-        rgb = display_gamut_whitepoint(rgb, tsn_const, p.cwp_lm, cfg.display_gamut, self.cwp);
+        rgb = display_gamut_whitepoint(
+            rgb,
+            tsn_const,
+            p.cwp_lm,
+            cfg.display_gamut,
+            self.cwp,
+            cfg.tone_tint.as_ref().map(|t| (t, cfg.tone_tint_amount)),
+        );
 
         // "Post Brilliance"
         if on(p.brlp_enable) {

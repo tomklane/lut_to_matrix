@@ -10,8 +10,9 @@
 //! 2. Refine the best few starts with bounded Levenberg–Marquardt over every look
 //!    parameter (slider ranges as bounds) plus the grey level. Modules a preset has off
 //!    are switched on at zero strength so the optimiser can use them.
-//!    Optionally the LUT's gray-axis cast is removed from the targets first
-//!    ([`crate::gray_axis`], D33), since OpenDRT's gray is always neutral.
+//!    With Tone Tint on (default, D50) the LUT's gray-axis tint is carried by a Tone Tint
+//!    recomputed for every candidate (creative white then stays D65); the LUT is always
+//!    matched as it is.
 //! 3. Safety checks on the result: finite in-range output, luminance that never falls as
 //!    exposure rises (else the fit is redone with brilliance frozen), and smoothness
 //!    compared with the stock presets.
@@ -19,15 +20,17 @@
 use std::time::Instant;
 
 use lutmatrix_opendrt::tables::{CWP_LABELS, LOOK_PRESET_LABELS, TONESCALE_PRESET_LABELS};
-use lutmatrix_opendrt::{Config, DisplayGamut as DrtGamut, Eotf, Kind, LookParams, OpenDrt, Presets};
+use lutmatrix_opendrt::{
+    Config, DisplayGamut as DrtGamut, Eotf, Kind, LookParams, OpenDrt, Presets, ToneTint, TONE_TINT_LO,
+};
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::difference::{Metric, Scorer};
-use crate::gray_axis::{GrayAxis, GrayPoint, NeutralGray, WhiteGain, DIFFUSE_WHITE_STOPS, VISIBLE_DUV};
+use crate::gray_axis::{GrayAxis, GrayPoint, VISIBLE_DUV};
 use crate::lut::{Interpolation, Transform};
-use crate::math::{whites, Vec3};
+use crate::math::{whites, Mat3, Vec3};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::curves::{di_decode, di_encode};
 use crate::spaces::{davinci, CameraSpaceId, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
@@ -64,12 +67,9 @@ pub struct MatchSettings {
     /// If the exposure sweep finds luminance falling with exposure, refit with
     /// brilliance frozen.
     pub auto_freeze_brilliance: bool,
-    /// Remove the LUT's gray-axis cast before matching (D33).
-    pub neutral_gray: NeutralGray,
-    /// Strength of that correction, 0…1.
-    pub neutral_amount: f64,
-    /// White for [`NeutralGray::WhiteGain`], stops over 18% gray (default: diffuse white).
-    pub white_stops: f64,
+    /// Carry the LUT's gray-axis tint as a Tone Tint (D50). Creative white is then D65
+    /// (the tint holds the LUT's white too) and `creative_whites` is not searched.
+    pub tone_tint: bool,
     /// Worker threads (0 = all cores).
     pub threads: usize,
 }
@@ -86,9 +86,7 @@ impl Default for MatchSettings {
             starts: 3,
             creative_whites: vec![2, 1, 3],
             auto_freeze_brilliance: true,
-            neutral_gray: NeutralGray::Off,
-            neutral_amount: 1.0,
-            white_stops: DIFFUSE_WHITE_STOPS,
+            tone_tint: true,
             threads: 0,
         }
     }
@@ -166,28 +164,15 @@ pub struct OpenDrtMatch {
     pub samples_used: usize,
     pub samples_total: usize,
     pub frozen: Vec<String>,
-    /// The LUT's gray axis as measured (before any correction), at whole stops.
+    /// The LUT's gray axis, at whole stops.
     #[serde(default)]
     pub gray_axis: Vec<GrayPoint>,
-    /// The same after the gray-axis correction (empty when there is none).
+    /// The fitted OpenDRT's gray axis at the same exposures (Tone Tint included).
     #[serde(default)]
-    pub gray_axis_corrected: Vec<GrayPoint>,
-    /// The gray-axis correction the targets were given (scores are against the corrected
-    /// LUT).
-    #[serde(default)]
-    pub neutral_gray: NeutralGray,
-    #[serde(default = "one")]
-    pub neutral_amount: f64,
-    /// White gain mode: the white used and the gain after the LUT.
-    #[serde(default)]
-    pub white_gain: Option<WhiteGain>,
+    pub gray_axis_fitted: Vec<GrayPoint>,
     pub safety: Safety,
     pub notes: Vec<String>,
     pub seconds: f64,
-}
-
-fn one() -> f64 {
-    1.0
 }
 
 struct Sample {
@@ -321,6 +306,52 @@ pub(crate) const NEUTRAL: [(&str, &[&str]); 9] = [
     ("hs_rgb_enable", &["hs_r", "hs_g", "hs_b"]),
     ("hs_cmy_enable", &["hs_c", "hs_m", "hs_y"]),
 ];
+
+/// Bradford cone response matrix (Lam 1985; CIE 160:2004), the same as OpenDRT's Tone
+/// Tint uses (in f32 there).
+fn bradford() -> Mat3 {
+    Mat3::new(0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296)
+}
+
+/// The Tone Tint that gives `cfg` the LUT's gray-axis colour (D50): at every measured gray
+/// (`grays`: stops, the LUT's absolute XYZ), log2 of the Bradford gains from D65 to the
+/// LUT's gray chromaticity, placed at the level OpenDRT's tonescale gives that gray
+/// (`tsn_const`), then sampled at the tint's one-stop points (linear in log level, ends
+/// held). None if fewer than two grays are usable.
+pub fn fit_tone_tint(cfg: &Config, grays: &[(f64, Vec3)]) -> Option<ToneTint> {
+    let mut plain = *cfg;
+    plain.tone_tint = None;
+    let drt = OpenDrt::new(&plain);
+    let m = bradford();
+    let d65 = whites::D65.to_xyz();
+    let lms65 = m * (d65 / d65.y);
+    let mut data: Vec<(f64, [f64; 3])> = Vec::new();
+    for (stops, xyz) in grays {
+        let key = drt.tone_key(to_di(&(d65 * (0.18 * 2f64.powf(*stops))))) as f64;
+        let lms = m * (xyz / xyz.y);
+        let lg = [0, 1, 2].map(|k| (lms[k] / lms65[k]).log2());
+        if key > 0.0 && key.is_finite() && lg.iter().all(|v| v.is_finite()) && data.last().is_none_or(|d| key.log2() > d.0 + 1e-9) {
+            data.push((key.log2(), lg));
+        }
+    }
+    if data.len() < 2 {
+        return None;
+    }
+    let at = |x: f64| -> [f64; 3] {
+        if x <= data[0].0 {
+            return data[0].1;
+        }
+        let last = data[data.len() - 1];
+        if x >= last.0 {
+            return last.1;
+        }
+        let i = data.partition_point(|d| d.0 <= x);
+        let (a, b) = (data[i - 1], data[i]);
+        let t = (x - a.0) / (b.0 - a.0);
+        [0, 1, 2].map(|k| a.1[k] + t * (b.1[k] - a.1[k]))
+    };
+    Some(ToneTint { lg: std::array::from_fn(|j| at(TONE_TINT_LO as f64 + j as f64).map(|v| v as f32)) })
+}
 
 const GREY_MIN: f64 = 3.0;
 const GREY_MAX: f64 = 25.0;
@@ -492,11 +523,13 @@ pub fn match_opendrt(
     let scorer = Scorer { metric, lab_white: whites::D65.to_xyz() * output.peak_nits() };
     let disp = output.rgb_to_xyz();
     let axis = GrayAxis::measure(lut, &input, &output, settings.interpolation);
-    let corrector = axis.corrector(settings.neutral_gray, settings.neutral_amount, settings.white_stops, &output);
-    let white_gain = corrector.as_ref().and_then(|c| c.white_gain());
-    let target = |code: &Vec3| {
-        let x = disp * output.decode(&lut.apply_rgb(code, settings.interpolation));
-        corrector.as_ref().map_or(x, |c| c.apply(&x))
+    let target = |code: &Vec3| disp * output.decode(&lut.apply_rgb(code, settings.interpolation));
+    // With Tone Tint on, every candidate gets the tint that matches the LUT's grays.
+    let grays = axis.tint_points().to_vec();
+    let tint_on = settings.tone_tint && grays.len() >= 2;
+    let tinted = |mut cfg: Config| -> Config {
+        cfg.tone_tint = if tint_on { fit_tone_tint(&cfg, &grays) } else { None };
+        cfg
     };
     let samples_total = colours.len();
     let samples: Vec<Sample> = colours
@@ -527,69 +560,38 @@ pub fn match_opendrt(
     .clamp(GREY_MIN, GREY_MAX) as f32;
 
     let mut notes = Vec::new();
-    if settings.neutral_gray == NeutralGray::WhiteGain && settings.neutral_amount > 0.0 {
-        notes.push(match white_gain {
-            Some(g) => {
-                let sig = g.signal.map_or(String::new(), |s| {
-                    format!(" (Gain on the display signal: R {:.3}, G {:.3}, B {:.3})", s[0], s[1], s[2])
-                });
-                let head = if g.headroom < 1.0 {
-                    format!(
-                        "; scaled down ×{:.3} ({:.2} stops) so no LUT output goes above signal 1",
-                        g.headroom,
-                        g.headroom.log2()
-                    )
-                } else {
-                    "; no LUT output goes above signal 1".to_string()
-                };
-                format!(
-                    "white at {:+.2} stops (Δu′v′ {:.4} from D65) balanced with a linear gain after the LUT: \
-                     R ×{:.3}, G ×{:.3}, B ×{:.3}{sig}, {:.0}%{head}; darker levels keep the LUT's cast \
-                     relative to that white; errors are against the balanced LUT",
-                    g.stops,
-                    g.duv,
-                    g.linear[0],
-                    g.linear[1],
-                    g.linear[2],
-                    100.0 * settings.neutral_amount.clamp(0.0, 1.0)
-                )
-            }
-            None => "white gain: the LUT's white could not be measured (no gray inside its input range \
-                     at or below that level); matched the LUT as it is"
-                .into(),
-        });
-    } else if let Some(w) = axis.worst().filter(|w| w.duv > VISIBLE_DUV) {
+    if let Some(w) = axis.worst().filter(|w| w.duv > VISIBLE_DUV) {
         let at = format!("{:+} stops", w.stops);
-        notes.push(match corrector {
-            None => format!(
-                "the LUT's gray axis is not neutral (largest cast Δu′v′ {:.4}, {}, at {at}); OpenDRT's gray is \
-                 neutral, so the fit trades other colours to get closer. Neutralize Gray removes the cast first",
+        notes.push(if tint_on {
+            format!(
+                "the LUT's gray axis is tinted (largest Δu′v′ {:.4}, {}, at {at}); carried by the preset's Tone Tint, \
+                 with creative white D65",
                 w.duv,
                 w.cast()
-            ),
-            Some(_) => format!(
-                "gray-axis cast removed before matching ({}, {:.0}%; largest was Δu′v′ {:.4}, {}, at {at}); \
-                 errors are against the corrected LUT",
-                settings.neutral_gray.label(),
-                100.0 * settings.neutral_amount.clamp(0.0, 1.0),
+            )
+        } else {
+            format!(
+                "the LUT's gray axis is not neutral (largest cast Δu′v′ {:.4}, {}, at {at}); without Tone Tint OpenDRT's \
+                 gray can only take a creative white, so the fit trades other colours to get closer",
                 w.duv,
                 w.cast()
-            ),
+            )
         });
     }
 
     let prob = Problem { samples, output, scorer, threads: nthreads };
 
     // 1. Preset search.
+    let whites = if tint_on { vec![2] } else { settings.creative_whites.clone() };
     let mut grid = Vec::new();
     for look in 0..LOOK_PRESET_LABELS.len() {
         for tone in 0..TONESCALE_PRESET_LABELS.len() {
-            for &cwp in &settings.creative_whites {
+            for &cwp in &whites {
                 grid.push((look, tone, cwp));
             }
         }
     }
-    let scored = parallel_map(&grid, prob.threads, |&(l, t, c)| prob.weighted(&preset_config(&base, l, t, c, grey0)));
+    let scored = parallel_map(&grid, prob.threads, |&(l, t, c)| prob.weighted(&tinted(preset_config(&base, l, t, c, grey0))));
     let mut ranked: Vec<(f64, PresetId)> = scored.into_iter().zip(grid).collect();
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut starts: Vec<(f64, PresetId)> = Vec::new();
@@ -621,14 +623,14 @@ pub fn match_opendrt(
             let reg = settings.regularization;
             let resid = |u: &[f64]| -> Vec<f64> {
                 let mut r: Vec<f64> =
-                    prob.errors(&vars.apply(&cfg0, u)).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+                    prob.errors(&tinted(vars.apply(&cfg0, u))).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
                 if reg > 0.0 {
                     r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
                 }
                 r
             };
             let u = bounded_lm(u0.clone(), &resid, settings.max_iterations, prob.threads);
-            let cfg = vars.apply(&cfg0, &u);
+            let cfg = tinted(vars.apply(&cfg0, &u));
             let s = prob.weighted(&cfg);
             if best.as_ref().is_none_or(|b| s < b.0) {
                 best = Some((s, cfg, *st));
@@ -667,8 +669,18 @@ pub fn match_opendrt(
 
     let (l, t, c) = start.1;
     let stock = prob.score(&preset_config(&base, 0, 11, 2, 10.0));
-    let best_preset = prob.score(&preset_config(&base, l, t, c, grey0));
+    let best_preset = prob.score(&tinted(preset_config(&base, l, t, c, grey0)));
     let fitted = prob.score(&cfg);
+    let drt = OpenDrt::new(&cfg);
+    let gray_axis_fitted = axis
+        .whole_stops()
+        .iter()
+        .map(|p| {
+            let gray = whites::D65.to_xyz() * (0.18 * 2f64.powf(p.stops));
+            let o = drt.apply(to_di(&gray));
+            GrayPoint::new(p.stops, &prob.display_xyz(o), &prob.output)
+        })
+        .collect();
     Ok(OpenDrtMatch {
         lut_name,
         input,
@@ -683,10 +695,7 @@ pub fn match_opendrt(
         samples_total,
         frozen,
         gray_axis: axis.whole_stops(),
-        gray_axis_corrected: corrector.as_ref().map_or(Vec::new(), |c| axis.corrected_whole_stops(c, &prob.output)),
-        neutral_gray: settings.neutral_gray,
-        neutral_amount: settings.neutral_amount,
-        white_gain,
+        gray_axis_fitted,
         safety,
         notes,
         seconds: t0.elapsed().as_secs_f64(),
@@ -869,10 +878,10 @@ mod tests {
     }
 
     /// The same preset with a display tint that grows with level (a film-print-like
-    /// cast): Neutralize Gray (every level) gives back the untinted preset, so the
-    /// search finds it again and the fit is far closer than matching the cast.
+    /// cast): with Tone Tint the search finds the preset again and the grays match; without
+    /// it, the fit is far worse.
     #[test]
-    fn neutral_gray_removes_a_level_dependent_cast() {
+    fn tone_tint_carries_a_level_dependent_cast() {
         let want = Config::from_presets(&Presets { look: 2, tonescale: 9, ..Presets::default() }).unwrap();
         let drt = OpenDrt::new(&want);
         let out = rec709();
@@ -883,16 +892,59 @@ mod tests {
             out.encode(&(Vec3::new(lin.x * t, lin.y * 1.01, lin.z / t).map(|v| v.min(1.0)) * out.peak_nits()))
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let base = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
-        let off = match_opendrt(&lut, None, input, rec709(), &base).unwrap();
-        let on = MatchSettings { neutral_gray: NeutralGray::Exposure, ..base };
+        let on = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
+        let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { tone_tint: false, ..on.clone() }).unwrap();
+        assert!(m.config.tone_tint.is_some() && off.config.tone_tint.is_none());
+        assert_eq!(m.config.look.cwp, 2.0, "creative white D65 with Tone Tint");
+        assert!(m.notes.iter().any(|n| n.contains("Tone Tint")), "{:?}", m.notes);
         assert!(off.notes.iter().any(|n| n.contains("not neutral")), "{:?}", off.notes);
-        assert!(m.notes.iter().any(|n| n.contains("removed")), "{:?}", m.notes);
-        assert_eq!((m.start.look, m.start.tonescale, m.start.creative_white), (2, 9, 2), "{}", m.start.description);
-        assert!(m.best_preset.mean < 0.6, "{:?}", m.best_preset);
-        assert!(m.fitted.mean < 0.5 * off.fitted.mean, "on {:?} off {:?}", m.fitted, off.fitted);
-        assert_eq!(m.neutral_gray, NeutralGray::Exposure);
-        assert!(m.gray_axis.iter().any(|p| p.duv > VISIBLE_DUV));
+        assert_eq!((m.start.look, m.start.tonescale), (2, 9), "{}", m.start.description);
+        assert!(m.fitted.mean < 0.75 * off.fitted.mean, "on {:?} off {:?}", m.fitted, off.fitted);
+        assert!(m.fitted.gray_mean < 0.4 * off.fitted.gray_mean, "on {:?} off {:?}", m.fitted, off.fitted);
+        // The fitted grays follow the LUT's.
+        assert_eq!(m.gray_axis_fitted.len(), m.gray_axis.len());
+        for (f, l) in m.gray_axis_fitted.iter().zip(&m.gray_axis) {
+            if l.l > 10.0 && l.nits < 90.0 {
+                assert!((f.duv - l.duv).abs() < 0.003, "{} stops: {} vs {}", l.stops, f.duv, l.duv);
+            }
+        }
+    }
+
+    /// An OpenDRT preset with a known Tone Tint as the "LUT": the fitted tint reproduces
+    /// it (at the points the grays cover), and so does the whole fit.
+    #[test]
+    fn recovers_a_tone_tint() {
+        let mut want = Config::from_presets(&Presets { look: 0, tonescale: 11, ..Presets::default() }).unwrap();
+        // Cool shadows, neutral mids, warm highlights.
+        want.tone_tint = Some(ToneTint {
+            lg: std::array::from_fn(|j| {
+                let t = (j as f32 - 6.0) / 3.0;
+                [0.05 * t, 0.0, -0.08 * t]
+            }),
+        });
+        let drt = OpenDrt::new(&want);
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let axis = GrayAxis::measure(&lut, &input, &rec709(), Interpolation::Tetrahedral);
+        let t = fit_tone_tint(&want, axis.tint_points()).unwrap();
+        // The fitted tint keeps gray luminance exactly, so compare the white each point
+        // gives (chromaticity), not the gains themselves.
+        let m = bradford();
+        let d65 = whites::D65.to_xyz();
+        let white = |lg: [f32; 3]| {
+            let x = m.try_inverse().unwrap() * (m * d65).component_mul(&Vec3::from(lg.map(|v| 2f64.powf(v as f64))));
+            (x.x / x.sum(), x.y / x.sum())
+        };
+        for j in 3..lutmatrix_opendrt::TONE_TINT_POINTS {
+            let (a, b) = (white(t.lg[j]), white(want.tone_tint.unwrap().lg[j]));
+            assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.0015, "point {j}: {a:?} vs {b:?}");
+        }
+        let s = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
+        let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
+        assert!(m.fitted.mean < 0.3 && m.fitted.gray_mean < 0.2, "{:?}", m.fitted);
     }
 }

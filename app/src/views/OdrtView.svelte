@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { api, DIFFUSE_WHITE_STOPS, type GrayPoint } from "../lib/api";
+  import { api, type GrayPoint } from "../lib/api";
   import { app, cameraName, fmt, gamutLabel, metricLabel, transferLabel } from "../lib/state.svelte";
   import { confirmAsk } from "../lib/platform";
   import Segmented from "../lib/ui/Segmented.svelte";
+  import Toggle from "../lib/ui/Toggle.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import DropHere from "./DropHere.svelte";
 
@@ -100,21 +101,19 @@
     if (p.duv < 0.0015 || c < 1e-6) return "var(--label-3)";
     return `lab(62% ${(45 * p.a) / c} ${(45 * p.b) / c})`;
   }
-  type GrayView = "lut" | "corrected";
-  let grayView = $state<GrayView>("corrected");
-  const hasCorrected = $derived((m?.gray_axis_corrected?.length ?? 0) > 0);
-  const showCorrected = $derived(hasCorrected && grayView === "corrected");
-  const gray = $derived((showCorrected ? m?.gray_axis_corrected : m?.gray_axis) ?? []);
+  type GrayView = "lut" | "fitted";
+  let grayView = $state<GrayView>("lut");
+  const hasFitted = $derived((m?.gray_axis_fitted?.length ?? 0) > 0);
+  const showFitted = $derived(hasFitted && grayView === "fitted");
+  const gray = $derived((showFitted ? m?.gray_axis_fitted : m?.gray_axis) ?? []);
   const grayLut = $derived(m?.gray_axis ?? []);
   const grayVisible = $derived(gray.filter((p) => p.l >= VISIBLE_L));
   const grayWorst = $derived(grayVisible.length ? grayVisible.reduce((a, b) => (b.duv > a.duv ? b : a)) : null);
-  // One scale for both views, so switching shows what the correction changed.
+  // One scale for both views, so switching shows how close the fit's grays are.
   const grayScale = $derived(
-    Math.max(0.015, ...[...grayLut, ...(m?.gray_axis_corrected ?? [])].filter((p) => p.l >= VISIBLE_L).map((p) => p.duv)),
+    Math.max(0.015, ...[...grayLut, ...(m?.gray_axis_fitted ?? [])].filter((p) => p.l >= VISIBLE_L).map((p) => p.duv)),
   );
-  const neutralOn = $derived(!!m && (m.neutral_gray ?? "off") !== "off");
-  const neutralLabel: Record<string, string> = { middle_gray: "middle gray", exposure: "every level", white_gain: "white gain" };
-  const wg = $derived(m?.white_gain ?? null);
+  const tintOn = $derived(!!m?.config.tone_tint);
 
   const bars = $derived(
     m
@@ -124,7 +123,7 @@
           {
             label: "Fitted",
             sub: `grey ${fmt(m.config.grey_nits)} nits${m.frozen.length ? ` · frozen: ${m.frozen.join(", ")}` : ""}${
-              neutralOn ? ` · neutral gray (${neutralLabel[m.neutral_gray!]}, ${Math.round(100 * (m.neutral_amount ?? 1))}%)` : ""
+              tintOn ? " · with Tone Tint" : ""
             }`,
             s: m.fitted,
           },
@@ -187,53 +186,10 @@
       </div>
       <div class="row">
         <div class="label">
-          Neutralize gray<div class="sub">Remove the LUT's gray-axis cast before matching (OpenDRT's gray is always neutral)</div>
+          Tone Tint<div class="sub">Carry the LUT's gray tint at every level as its own menu in the DCTL, independent of look and tonescale</div>
         </div>
-        <div class="value">
-          <Segmented
-            bind:value={app.match.neutral_gray}
-            label="Neutralize gray"
-            options={[
-              { value: "off", label: "Off", title: "Match the LUT as it is, cast included" },
-              { value: "middle_gray", label: "Middle gray", title: "One white balance, taken from the LUT's 18% gray, for every colour" },
-              { value: "exposure", label: "Every level", title: "White-balance each brightness level to the LUT's own gray there" },
-              { value: "white_gain", label: "White gain", title: "Balance the LUT's white with one gain after the LUT, like a Gain node; darker levels keep their look relative to it" },
-            ]}
-          />
-        </div>
+        <div class="value"><Toggle bind:checked={app.match.tone_tint} label="Tone Tint" /></div>
       </div>
-      {#if app.match.neutral_gray === "white_gain"}
-        <div class="row">
-          <div class="label">White at<div class="sub">The level made D65 by the gain</div></div>
-          <div class="value">
-            <Segmented
-              bind:value={app.match.white_stops}
-              label="White level"
-              options={[
-                { value: DIFFUSE_WHITE_STOPS, label: "Diffuse white", title: "A 90% white card, +2.3 stops over 18% gray" },
-                { value: 3, label: "+3 stops" },
-                { value: 5, label: "+5 stops" },
-              ]}
-            />
-          </div>
-        </div>
-      {/if}
-      {#if app.match.neutral_gray !== "off"}
-        <div class="row">
-          <div class="label">Amount<div class="sub">Less than 100% keeps some of the cast</div></div>
-          <div class="value">
-            <Segmented
-              bind:value={app.match.neutral_amount}
-              label="Neutralize amount"
-              options={[
-                { value: 0.5, label: "50%" },
-                { value: 0.75, label: "75%" },
-                { value: 1, label: "100%" },
-              ]}
-            />
-          </div>
-        </div>
-      {/if}
       <div class="row">
         <div class="label">Effort</div>
         <div class="value">
@@ -282,15 +238,15 @@
         {#if gray.length}
           <div class="group-title">Gray axis — cast from D65</div>
           <div class="card gray">
-            {#if hasCorrected}
+            {#if hasFitted}
               <div class="gray-head">
-                <span class="muted">{showCorrected ? "What the fit matched: the LUT after the correction" : "The LUT as it is"}</span>
+                <span class="muted">{showFitted ? `The fitted OpenDRT${tintOn ? ", with its Tone Tint" : ""}` : "The LUT"}</span>
                 <Segmented
                   bind:value={grayView}
                   label="Gray axis view"
                   options={[
                     { value: "lut", label: "LUT" },
-                    { value: "corrected", label: "After correction" },
+                    { value: "fitted", label: "Fitted" },
                   ]}
                 />
               </div>
@@ -309,25 +265,12 @@
             <div class="sub muted">
               {#if grayWorst && grayWorst.duv > VISIBLE_DUV}
                 Largest visible cast Δu′v′ {fmt(grayWorst.duv, 4)}, {castName(grayWorst)}, at {grayWorst.stops >= 0 ? "+" : ""}{grayWorst.stops} stops.
-                {#if !neutralOn}Neutralize gray can remove it before matching.{/if}
+                {#if !showFitted && !tintOn}Tone Tint can carry it.{/if}
               {:else}
                 Neutral to within Δu′v′ {fmt(grayWorst?.duv ?? 0, 4)}.
               {/if}
               Faded bars are too dark to see (L* below {VISIBLE_L}).
             </div>
-            {#if wg}
-              <div class="sub num gain">
-                Gain after the LUT, white at {wg.stops >= 0 ? "+" : ""}{fmt(wg.stops, 2)} stops: linear R ×{fmt(wg.linear[0], 3)} · G ×{fmt(wg.linear[1], 3)} · B ×{fmt(wg.linear[2], 3)}
-                {#if wg.signal}— on the display signal (a Gain control) R {fmt(wg.signal[0], 3)} · G {fmt(wg.signal[1], 3)} · B {fmt(wg.signal[2], 3)}{/if}
-                <div class="faint">
-                  {#if (wg.headroom ?? 1) < 1}
-                    Scaled down ×{fmt(wg.headroom ?? 1, 3)} ({fmt(Math.log2(wg.headroom ?? 1), 2)} stops) so no LUT output goes above 1.
-                  {:else}
-                    No LUT output goes above 1 with this gain.
-                  {/if}
-                </div>
-              </div>
-            {/if}
           </div>
         {/if}
 
@@ -447,9 +390,6 @@
   }
   .gray {
     gap: 6px;
-  }
-  .gain {
-    color: var(--label);
   }
   .gray-head {
     display: flex;

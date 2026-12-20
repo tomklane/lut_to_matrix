@@ -363,7 +363,7 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   (`ADDED_DISPLAY_ENCODINGS`), and `lut_match_dctl_matches_port` compiles a built DCTL and
   checks encoding 9 against the port.
 
-## D33 — Neutralize Gray for OpenDRT matching (user request 2026-10-26)
+## D33 — Neutralize Gray for OpenDRT matching (user request 2026-10-26; removed in 0.13, D50)
 - Several of the user's LUTs (print emulations especially) render scene
   neutrals off D65, and differently by level: e.g. one goes from red-orange in
   the shadows (Δu′v′ 0.009) to yellow-green at and above middle gray (0.012–0.014, b* up
@@ -394,7 +394,7 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   2.19/3.94 → 2.27/3.01 (its gray error is mostly tone, not colour). The first every-level
   fit exceeds the smoothness warning (0.35 vs 0.22 stock); at 50% it passes.
 
-## D34 — White gain mode (user request 2026-10-26)
+## D34 — White gain mode (user request 2026-10-26; removed in 0.13, D50)
 - A fourth Neutralize Gray mode, **White gain**: one per-channel gain in display-linear
   light after the LUT, green held at 1, chosen so that the LUT's white becomes D65 (with
   `neutral_amount`, part way in u′v′). It is what a colorist does with a Gain node after
@@ -415,7 +415,7 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - Gain values equal an independent simulation (look B, +3 stops: R ×0.908, B ×1.344
   linear = R 0.961, B 1.131 on the 2.4 signal).
 
-## D35 — White gain never takes the signal above 1 (user request 2026-10-26)
+## D35 — White gain never takes the signal above 1 (user request 2026-10-26; removed in 0.13, D50)
 - A gain after the LUT that pushes a channel past signal 1 clips in Resolve, so the White
   gain is scaled down, all three channels by the same factor (`WhiteGain::headroom`, so
   the white stays D65), until the LUT's largest output in every channel, times its gain,
@@ -794,4 +794,54 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   in unticked (D43's lesson). The reported ΔE2000 is the fit's, before compression; the
   chart's colours are below the threshold, so it doesn't change them (a patch the fit
   itself pushes out, such as a noisy black, can move).
+
+## D50 — Tone Tint; Neutralize Gray removed (user request 2026-12-19)
+- OpenDRT can only tint grays through Creative White: one of six daylight whites, either
+  at every level or growing towards the highlights (Creative White Range). Checked on the
+  port: the nine stock looks render a gray ramp neutral to 1e-7 with creative white D65;
+  300 random settings of every look slider, at most 0.19 % of signal. A print LUT's tint
+  (red-orange shadows with yellow-green highlights, D33) is out of reach, so the match
+  either distorted other colours or, with Neutralize Gray, threw the tint away.
+- **Tone Tint**, added to the port and to the written DCTL: a white balance that depends
+  on the level. Ten points, one stop apart, keyed on log2 of OpenDRT's `tsn_const` (2^-9 …
+  1; the tonescaled level at the 100-nit reference that Creative White Range uses, about
+  0.1 at middle gray). Each point is log2 of the Bradford cone gains from D65 to the
+  tint's white; Catmull-Rom between points, ends held; `Tone Tint Amount` scales the log
+  gains. Bradford: Lam 1985 as in CIE 160:2004 (colour-science `CAT_BRADFORD`).
+- **Where in OpenDRT:** in `display_gamut_whitepoint`, right after the creative white is
+  mixed in (XYZ) and before the display gamut conversion. Earlier stages would treat the
+  tinted grays as colours (hue shift, purity, brilliance act on them, differently per
+  look), the path to white would remove the tint in the highlights, and undoing the
+  rendering-space desaturation would scale it by 1/(1 − rs_sa) per look. After OpenDRT
+  only the display signal is left to key on, which moves with HDR peak, and the output is
+  already clamped. Keyed on `tsn_const` the tint follows displayed brightness, the same
+  choice as Neutralize Gray's "every level" (D33), and is the same in SDR and HDR.
+- **Peak:** a tinted white can exceed 1 in a channel. Like OpenDRT's creative-white
+  normalisation, the tint's white at the top point is converted to the display gamut and,
+  if any channel is above 1, everything is scaled by 1/max, blended in by level
+  (`norm·k + 1 − k`, k = clamp(tsn_const)): about 1 % of that at middle gray.
+  Interplay with a non-D65 creative white on top is not normalised (the clamp catches it).
+  Post Brilliance sees tinted grays as slightly coloured (its global term only), as it
+  already does for creative whites.
+- **DCTL:** a Tone Tint menu (USE LOOK PRESET, Off, then every preset that has one) and a
+  Tone Tint Amount slider, next to Creative White. LUT Match presets set their own table
+  (`tt`), stock looks none; `display_gamut_whitepoint` gets `tt, tt_amt`. Bit-identical
+  to the port: 1440 cases (all looks incl. LUT presets, three tonescales, five display
+  encodings incl. P3-DCI, XYZ and PQ, every menu setting, amount 0.4).
+- **Fit:** with Tone Tint on (default), every candidate (preset search, every optimiser
+  step, the result) gets the tint that matches the LUT's grays: at each measured gray (¼
+  stops, no channel at the peak) the Bradford gains from D65 to the LUT's gray
+  chromaticity, placed at the `tsn_const` that candidate's tonescale gives that gray,
+  sampled at the ten points (linear in log level, ends held). Gray luminance is kept
+  exactly (both whites at Y = 1), so tone stays with the tonescale. Creative white is then
+  fixed at D65 (the tint holds the LUT's white too: Creative White can only reach six
+  whites) and not searched. Report: the LUT's gray axis and the fitted OpenDRT's.
+- Tests: a preset with a growing display tint: Tone Tint 0.067 mean ΔE2000 (gray 0.056)
+  vs 0.109 (gray 0.236) without; an OpenDRT preset with a known Tone Tint as the LUT: the
+  fitted tint's whites within 0.0015 xy of the known ones.
+- **Neutralize Gray (D33–D35) removed:** the LUT is always matched as it is. Its modes
+  are gone from the settings, CLI (`--neutral-gray`, `--neutral-amount`,
+  `--white-stops`; now `--no-tone-tint`) and app; old saved reports and presets still
+  load (the removed fields are ignored). Presets now store their Tone Tint; presets fitted
+  before 0.13 have none.
 

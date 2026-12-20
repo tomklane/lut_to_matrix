@@ -110,6 +110,26 @@ index_enum!(
     }
 );
 
+/// Number of points of a [`ToneTint`] curve.
+pub const TONE_TINT_POINTS: usize = 10;
+/// The level of a [`ToneTint`] curve's first point, log2 of OpenDRT's `tsn_const` (the
+/// tonescaled level at the 100-nit reference that Creative White Range uses: about 0.1 at
+/// middle gray, 1 at peak white). The points are one stop apart, up to log2 = 0.
+pub const TONE_TINT_LO: f32 = -9.0;
+
+/// Tone Tint (not in stock OpenDRT; added by this crate's writer, DECISIONS.md D50): a
+/// white balance that depends on the level, applied right after Creative White. Each
+/// point holds log2 of the Bradford cone gains that take D65 to the tint's white at that
+/// level; between points a Catmull-Rom spline (ends held). Luminance of grays is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ToneTint {
+    pub lg: [[f32; 3]; TONE_TINT_POINTS],
+}
+
+fn one() -> f32 {
+    1.0
+}
+
 /// Everything OpenDRT's transform depends on (the DCTL's stickshift mode).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -133,6 +153,12 @@ pub struct Config {
     pub eotf: Eotf,
     /// Clamp the output to 0–1 (`clamp`).
     pub clamp: bool,
+    /// Tone Tint (None: off, as stock OpenDRT).
+    #[serde(default)]
+    pub tone_tint: Option<ToneTint>,
+    /// Tone Tint Amount, 0…1.
+    #[serde(default = "one")]
+    pub tone_tint_amount: f32,
 }
 
 /// The DCTL's preset menus.
@@ -226,6 +252,8 @@ impl Config {
             display_gamut,
             eotf,
             clamp: true,
+            tone_tint: None,
+            tone_tint_amount: 1.0,
         })
     }
 }

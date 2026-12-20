@@ -251,7 +251,12 @@ class AppState {
     if (prefs.settings && typeof prefs.settings === "object")
       this.settings = { ...structuredClone(defaultSettings), ...(prefs.settings as Partial<Settings>) };
     if (prefs.match && typeof prefs.match === "object")
-      this.match = { ...structuredClone(defaultMatchSettings), ...(prefs.match as Partial<MatchSettings>) };
+      // Only known keys: settings that were removed (e.g. Neutralize Gray, 0.13) are dropped.
+      this.match = Object.fromEntries(
+        Object.entries({ ...structuredClone(defaultMatchSettings), ...(prefs.match as Partial<MatchSettings>) }).filter(
+          ([k]) => k in defaultMatchSettings,
+        ),
+      ) as unknown as MatchSettings;
     if (prefs.through && typeof prefs.through === "object") this.through = prefs.through as Through;
     if (typeof prefs.lastDir === "string") this.lastDir = prefs.lastDir;
   }
