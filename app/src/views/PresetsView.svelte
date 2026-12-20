@@ -96,8 +96,8 @@
   <div class="top">
     <p class="muted">
       Your OpenDRT presets, fitted to LUTs (LUT Match) or to colour charts (Chart). They are stored only on this computer and are not part of the app.
-      Build writes OpenDRT with the ticked presets added to its Look Preset menu, in this order,
-      and a P3-D65 2.6 power option (“DCI - 2.6 Power / P3-D65”) added to its Display Encoding Preset menu.
+      Build writes OpenDRT with the ticked presets added to its Look Preset menu, in this order, their tonescales added to its Tonescale
+      Preset menu (so a LUT's tonescale can go on any look), and a P3-D65 2.6 power option (“DCI - 2.6 Power / P3-D65”) added to its Display Encoding Preset menu.
     </p>
     <div class="actions">
       <button class="btn" onclick={importFiles}><Icon name="plus" size={14} /> Import…</button>
@@ -151,7 +151,7 @@
         </div>
       {/each}
     </div>
-    <p class="faint small">Numbers on the left are the presets' Look Preset menu positions in the built DCTL (OpenDRT's own looks are 0–8).</p>
+    <p class="faint small">Numbers on the left are the presets' Look Preset menu positions in the built DCTL (OpenDRT's own looks are 0–8); in the Tonescale Preset menu they come after OpenDRT's 13 tonescales, in the same order.</p>
   {/if}
 
   {#if app.presets?.problems.length}

@@ -4,13 +4,15 @@
 //! tonescale: `lg_scale` multiplies the Display Grey Luminance slider, but only with
 //! Tonescale Preset = USE LOOK PRESET. With any stock tonescale preset `lg_scale` is 1,
 //! so every look shares the slider's exposure (user decision, DECISIONS.md D24).
+//! Each preset's tonescale is also in the Tonescale Preset menu (after the stock ones):
+//! its tonescale parameters and its `lg_scale`, on whichever look is chosen (D54).
 //! A preset can carry a Tone Tint (DECISIONS.md D50): the written DCTL gets a Tone Tint
 //! menu (USE LOOK PRESET, Off, then every preset's tint) and a Tone Tint Amount slider,
 //! applied right after Creative White. A preset can also carry Hue Shaping (D52): a Hue
 //! Shaping menu (USE LOOK PRESET, Off, then every preset's shaping) and a Hue Shaping
 //! Amount slider, applied to the RGB ratios. The stock presets are untouched.
 
-use crate::params::{Config, Kind, LookParams, Presets, ToneTint, ADDED_DISPLAY_ENCODINGS, TONE_TINT_LO, TONE_TINT_POINTS};
+use crate::params::{Config, Kind, LookParams, Presets, ToneParams, ToneTint, ADDED_DISPLAY_ENCODINGS, TONE_TINT_LO, TONE_TINT_POINTS};
 use crate::shape::{HueShape, HUE_SHAPE_BLEND_P, HUE_SHAPE_C0, HUE_SHAPE_MID, HUE_SHAPE_NC};
 use crate::transform::{MATRIX_BRADFORD, MATRIX_BRADFORD_INV};
 use crate::M3;
@@ -50,6 +52,42 @@ impl LutMatchPreset {
         cfg.hue_shape = self.hue_shape;
         Some(cfg)
     }
+}
+
+/// The OpenDRT configuration Resolve runs for a DCTL written with `presets`, with the
+/// menus as in `p` (look and tonescale indices past the stock ones are the presets, in
+/// order), Tone Tint and Hue Shaping menus at USE LOOK PRESET, and the Display Grey
+/// Luminance slider at `grey_slider`. None if an index is out of range.
+pub fn lut_match_config(presets: &[LutMatchPreset], p: &Presets, grey_slider: f32) -> Option<Config> {
+    let n_look = crate::tables::LOOK_PRESET_LABELS.len();
+    let n_ts = crate::tables::TONESCALE_PRESET_LABELS.len();
+    let lp = match p.look.checked_sub(n_look) {
+        Some(i) => Some(presets.get(i)?),
+        None => None,
+    };
+    let look = match lp {
+        Some(lp) => lp.look,
+        None => LookParams::preset(p.look)?,
+    };
+    let tp = match p.tonescale.checked_sub(n_ts) {
+        Some(i) => Some(presets.get(i)?),
+        None => None,
+    };
+    let stock_ts = if tp.is_some() { 0 } else { p.tonescale };
+    let mut cfg = Config::from_look(look, &Presets { tonescale: stock_ts, ..*p })?;
+    cfg.grey_nits = grey_slider;
+    cfg.grey_scale = match (p.tonescale, lp, tp) {
+        (_, _, Some(tp)) => tp.lg_scale(),
+        (0, Some(lp), None) => lp.lg_scale(),
+        _ => 1.0,
+    };
+    if let Some(tp) = tp {
+        // After the look, before creative white: tonescale fields only.
+        ToneParams::from_look(&tp.look).apply_to(&mut cfg.look);
+    }
+    cfg.tone_tint = lp.and_then(|l| l.tone_tint);
+    cfg.hue_shape = lp.and_then(|l| l.hue_shape);
+    Some(cfg)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +147,26 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
     let combo2 = format!("DEFINE_UI_PARAMS(look_preset, Look Preset, DCTLUI_COMBO_BOX, 0, {{{ids2}}}, {{{names2}}})");
     src = replace_once(&src, &combo, &combo2, "look preset menu")?;
 
+    // Tonescale Preset menu: every preset's tonescale after the stock ones.
+    let nt0 = crate::tables::TONESCALE_PRESET_LABELS.len();
+    let ts_ids: String = (0..nt0).map(|i| format!("tsprst{i}")).collect::<Vec<_>>().join(", ");
+    let ts_combo = format!(
+        "DEFINE_UI_PARAMS(tonescale_preset, Tonescale Preset, DCTLUI_COMBO_BOX, 0, {{{ts_ids}}}, {{{}}})",
+        crate::tables::TONESCALE_PRESET_LABELS.join(", ")
+    );
+    let mut ts_ids2 = ts_ids.clone();
+    let mut ts_names2 = crate::tables::TONESCALE_PRESET_LABELS.join(", ");
+    for (i, name) in clean.iter().enumerate() {
+        ts_ids2.push_str(&format!(", tsprst{}", nt0 + i));
+        ts_names2.push_str(&format!(", {name}"));
+    }
+    src = replace_once(
+        &src,
+        &ts_combo,
+        &format!("DEFINE_UI_PARAMS(tonescale_preset, Tonescale Preset, DCTLUI_COMBO_BOX, 0, {{{ts_ids2}}}, {{{ts_names2}}})"),
+        "tonescale preset menu",
+    )?;
+
     // Extra Display Encoding Presets, appended so the stock indices keep their meaning.
     src = add_display_encodings(src)?;
 
@@ -152,7 +210,7 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
         &src,
         "  License: GPLv3\n  -------------------------------------------------*/",
         &format!(
-            "  License: GPLv3\n  -------------------------------------------------\n\n  MODIFIED by LUT Matrix {} (https://github.com/tomklane/lut_to_matrix): added\n  'LUT Match' look presets fitted to specific LUTs, a per-preset Display Grey\n  Luminance scale (lg_scale), applied only with Tonescale Preset = USE LOOK PRESET,\n  a Tone Tint (a level-dependent white balance after Creative White, with its own\n  menu and amount), Hue Shaping (per-hue chroma, hue and brightness on the RGB\n  ratios, with its own menu and amount) and a 'DCI - 2.6 Power / P3-D65' Display\n  Encoding Preset.\n  Original presets unchanged. Distributed under GPLv3.{}\n  -------------------------------------------------*/",
+            "  License: GPLv3\n  -------------------------------------------------\n\n  MODIFIED by LUT Matrix {} (https://github.com/tomklane/lut_to_matrix): added\n  'LUT Match' look presets fitted to specific LUTs, a per-preset Display Grey\n  Luminance scale (lg_scale), applied only with Tonescale Preset = USE LOOK PRESET,\n  each preset's tonescale (with its lg_scale) in the Tonescale Preset menu,\n  a Tone Tint (a level-dependent white balance after Creative White, with its own\n  menu and amount), Hue Shaping (per-hue chroma, hue and brightness on the RGB\n  ratios, with its own menu and amount) and a 'DCI - 2.6 Power / P3-D65' Display\n  Encoding Preset.\n  Original presets unchanged. Distributed under GPLv3.{}\n  -------------------------------------------------*/",
             env!("CARGO_PKG_VERSION"),
             if note.is_empty() { String::new() } else { format!("\n  {note}") }
         ),
@@ -208,6 +266,29 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
         ));
     }
     src.insert_str(b1, &branches);
+
+    // Tonescale branches after the last stock tonescale: the preset's tonescale fields and
+    // its grey (the stock-tonescale reset of lg_scale below comes before them).
+    let tn = ["tn_con", "tn_sh", "tn_toe", "tn_off", "tn_hcon_enable", "tn_hcon", "tn_hcon_pv", "tn_hcon_st", "tn_lcon_enable", "tn_lcon", "tn_lcon_w"];
+    let last_ts = format!("  else if (tonescale_preset=={}) {{ //", nt0 - 1);
+    let t0 = src.find(&last_ts).ok_or(WriteError::Source("last stock tonescale preset"))?;
+    let t1 = src[t0..].find("\n  }\n").ok_or(WriteError::Source("last stock tonescale preset"))? + t0 + "\n  }\n".len();
+    let mut ts_branches = String::new();
+    for (i, (p, name)) in presets.iter().zip(&clean).enumerate() {
+        let vals: Vec<String> = ToneParams::from_look(&p.look)
+            .to_array()
+            .iter()
+            .zip(tn)
+            .map(|(v, n)| if n.ends_with("_enable") { format!("{n} = {}", v.round() as i32) } else { format!("{n} = {}", lit(*v)) })
+            .collect();
+        ts_branches.push_str(&format!(
+            "  else if (tonescale_preset=={}) {{ // {name}: the LUT Match preset's tonescale and grey\n    {};\n    lg_scale = {};\n  }}\n",
+            nt0 + i,
+            vals.join(", "),
+            lit(p.lg_scale()),
+        ));
+    }
+    src.insert_str(t1, &ts_branches);
 
     // Stock tonescale presets revert to the slider's exposure.
     let ts = "  // if (tonescale_preset==0) // Do nothing and use tonescale settings from the look preset\n";
@@ -436,8 +517,9 @@ mod tests {
         assert!(d.contains("brl_r = -1e-7f"));
         assert!(d.contains("lg_scale = 0.73f;"));
         assert!(d.contains("if (tonescale_preset!=0) lg_scale = 1.0f;"));
-        // header, declaration, 2 presets, tonescale rule (comment + code), ts_y0, s_Lp100
-        assert_eq!(d.matches("lg_scale").count(), 8);
+        // header (2), declaration, 2 presets, 2 preset tonescales, tonescale rule (comment +
+        // code), ts_y0, s_Lp100
+        assert_eq!(d.matches("lg_scale").count(), 11);
         // P3-D65 2.6 display encoding appended to the menu, with its branch.
         assert!(d.contains("rec2100hlg, dolbypq, denc9}, {"));
         assert!(d.contains("Dolby - PQ / P3-D65, DCI - 2.6 Power / P3-D65})"));
@@ -471,6 +553,20 @@ mod tests {
         // Without tinted presets the menu has just USE LOOK PRESET and Off.
         let d = lut_match_dctl(&[preset("Plain")], "").unwrap();
         assert!(d.contains("{_tt0, _tt1}, {USE LOOK PRESET, Off})"));
+    }
+
+    #[test]
+    fn writes_each_presets_tonescale_in_the_tonescale_menu() {
+        let d = lut_match_dctl(&[preset("First"), preset("Second")], "").unwrap();
+        assert!(d.contains("tsprst13, tsprst14, tsprst15}, {USE LOOK PRESET, Low Contrast,"));
+        assert!(d.contains("DaGrinchi ToneGroan, First, Second})"));
+        let b = d.find("  else if (tonescale_preset==14) { // First: the LUT Match preset's tonescale and grey\n").expect("branch");
+        // After the stock tonescales and after the stock-tonescale reset of lg_scale.
+        assert!(b > d.find("  else if (tonescale_preset==13)").unwrap());
+        assert!(b > d.find("  if (tonescale_preset!=0) lg_scale = 1.0f;").unwrap());
+        let branch = &d[b..b + d[b..].find("\n  }\n").unwrap()];
+        assert!(branch.contains("tn_con = ") && branch.contains("tn_lcon_enable = ") && branch.contains("lg_scale = 0.73f;"), "{branch}");
+        assert!(!branch.contains("rs_sa"), "tonescale fields only");
     }
 
     #[test]

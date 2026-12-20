@@ -62,6 +62,23 @@ impl ToneParams {
     pub fn preset(i: usize) -> Option<ToneParams> {
         i.checked_sub(1).and_then(|k| TONESCALE_PRESETS.get(k)).map(|p| p.1)
     }
+
+    /// The tonescale fields of a look (what a tonescale preset sets).
+    pub fn from_look(l: &LookParams) -> ToneParams {
+        ToneParams {
+            tn_con: l.tn_con,
+            tn_sh: l.tn_sh,
+            tn_toe: l.tn_toe,
+            tn_off: l.tn_off,
+            tn_hcon_enable: l.tn_hcon_enable,
+            tn_hcon: l.tn_hcon,
+            tn_hcon_pv: l.tn_hcon_pv,
+            tn_hcon_st: l.tn_hcon_st,
+            tn_lcon_enable: l.tn_lcon_enable,
+            tn_lcon: l.tn_lcon,
+            tn_lcon_w: l.tn_lcon_w,
+        }
+    }
 }
 
 macro_rules! index_enum {

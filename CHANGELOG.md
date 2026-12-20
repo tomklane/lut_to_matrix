@@ -6,6 +6,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-20
+
+### Added
+- The built OpenDRT DCTL lists **each LUT Match preset's tonescale in the Tonescale Preset
+  menu**, after OpenDRT's own, under the preset's name (DECISIONS D54). Choosing it sets
+  that preset's tonescale (contrast, shoulder, toe, offset, high and low contrast) and its
+  middle-gray level on whichever look is chosen, so a LUT's tone curve can go on a stock
+  look or another LUT's look, and a LUT's look on any tonescale. Bit-identical to the app's
+  OpenDRT (3250 cases).
+
 ## [0.14.1] - 2026-12-20
 
 ### Fixed
