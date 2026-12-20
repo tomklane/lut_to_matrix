@@ -340,7 +340,7 @@ fn compare(name: &str, cfg: &Config, inputs: &[[f32; 3]], want: &[[f32; 3]], tol
 /// Tonescale Preset = USE LOOK PRESET); the added P3-D65 2.6 display encoding (9) too.
 #[test]
 fn lut_match_dctl_matches_port() {
-    use lutmatrix_opendrt::writer::{lut_match_dctl, LutMatchPreset};
+    use lutmatrix_opendrt::writer::{lut_match_config, lut_match_dctl, LutMatchPreset};
     let Some(cxx) = cxx() else {
         eprintln!("SKIPPED: no C++ compiler (set CXX)");
         return;
@@ -369,7 +369,8 @@ fn lut_match_dctl_matches_port() {
     let (exe, _) = build_harness(&cxx, &dir, &dctl);
     let mut cases = Vec::new();
     for look in 0..13 {
-        for tonescale in [0, 4, 11] {
+        // Stock tonescales, then two of the presets' own (14 = the first preset's).
+        for tonescale in [0, 4, 11, 14, 16] {
             for display_encoding in [0, 4, 5, 6, 9] {
                 for slider in [10.0f32, 7.0] {
                     // Tone Tint menu: USE LOOK PRESET, Off, each tint; amount 1 or 0.4.
@@ -378,16 +379,20 @@ fn lut_match_dctl_matches_port() {
                         [(0usize, 1.0f32, 0usize, 1.0f32), (1, 1.0, 1, 1.0), (2, 1.0, 2, 1.0), (3, 0.4, 3, 0.6), (0, 1.0, 3, 1.0)]
                     {
                         let p = Presets { look, tonescale, display_encoding, ..Presets::default() };
-                        let mut case = if look < 9 {
-                            preset_case(String::new(), p, |c| c.grey_nits = slider)
-                        } else {
-                            let mut c = preset_case(String::new(), Presets { look: 0, ..p }, |_| {});
-                            c.cfg = presets[look - 9].config(&p, slider).unwrap();
-                            c.cpp[0].1 = look as f64;
-                            c.cpp.retain(|(k, _)| k != "tn_Lg");
-                            c.cpp.push(("tn_Lg".into(), slider as f64));
-                            c
-                        };
+                        let mut case = preset_case(String::new(), Presets { look: 0, tonescale: 0, ..p }, |_| {});
+                        case.cfg = lut_match_config(&presets, &p, slider).unwrap();
+                        if look >= 9 && tonescale < 14 {
+                            assert_eq!(Some(case.cfg), presets[look - 9].config(&p, slider));
+                        }
+                        if look < 9 && tonescale < 14 {
+                            let mut stock = Config::from_presets(&p).unwrap();
+                            stock.grey_nits = slider;
+                            assert_eq!(case.cfg, stock);
+                        }
+                        case.cpp[0].1 = look as f64;
+                        case.cpp[1].1 = tonescale as f64;
+                        case.cpp.retain(|(k, _)| k != "tn_Lg");
+                        case.cpp.push(("tn_Lg".into(), slider as f64));
                         match tt {
                             0 => {}
                             1 => case.cfg.tone_tint = None,
@@ -421,6 +426,11 @@ fn lut_match_dctl_matches_port() {
         worst = worst.max(compare(&case.name, &case.cfg, inp, want, 2e-5));
     }
     eprintln!("LUT Match DCTL vs port: {} cases, worst relative difference {worst:.2e}", cases.len());
+    // A preset's tonescale on a stock look is its tonescale and grey, not the look's.
+    let std_ts = lut_match_config(&presets, &Presets { look: 0, tonescale: 14, ..Presets::default() }, 10.0).unwrap();
+    assert_eq!(std_ts.look.tn_con, presets[0].look.tn_con);
+    assert_eq!(std_ts.look.rs_sa, LookParams::preset(0).unwrap().rs_sa);
+    assert_eq!(std_ts.grey_scale, presets[0].lg_scale());
     // The shaping is exercised: it changes the output of the shaped presets.
     let p = Presets::default();
     let (mut on, mut off) = (presets[0].config(&p, 10.0).unwrap(), presets[0].config(&p, 10.0).unwrap());

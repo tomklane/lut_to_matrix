@@ -960,3 +960,20 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - **Result** (print LUT): mean 1.57, p95 3.60, gray 0.33; brightness noise 1.17× (worst
   1.52×), colour 1.20×; 0 folds; sharpest transition 0.144 (stock 0.150); renders as
   smooth as 0.14.0.
+
+## D54 — LUT Match tonescales in the Tonescale Preset menu (user request 2026-12-20)
+- Each LUT Match preset's tonescale is appended to the DCTL's Tonescale Preset menu (after
+  the 13 stock tonescales, same order and names as in the Look Preset menu). Its branch
+  continues the stock `else if` chain and sets the eleven fields a stock tonescale preset
+  sets (`tn_con`, `tn_sh`, `tn_toe`, `tn_off`, `tn_hcon_enable/_hcon/_pv/_st`,
+  `tn_lcon_enable/_lcon/_w`) from the preset's fitted look, plus its `lg_scale`: the
+  middle-gray level is part of the tonescale (D24). It comes after the stock-tonescale
+  reset of `lg_scale`, so with a LUT tonescale the grey is that LUT's, with a stock one the
+  slider's, with USE LOOK PRESET the look preset's.
+- Tone Tint and Hue Shaping stay with the look (their own menus can move them), Creative
+  White with its menu. As with the stock presets, a tonescale fitted together with one
+  look is not guaranteed to match its LUT on another look.
+- `writer::lut_match_config` resolves every menu combination like the DCTL; the parity test
+  covers 13 looks × 5 tonescales (two stock, ACES-2.0, two LUT tonescales) × 5 display
+  encodings × both grey sliders × Tone Tint / Hue Shaping menu settings: 3250 cases,
+  identical.
