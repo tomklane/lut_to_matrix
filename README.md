@@ -47,7 +47,9 @@ appear with how sure the detection is; change them with the pop-up menus. The ma
 its error statistics and before/after swatches of every sample update as you change
 anything. *Export DCTL…* writes the DCTL plus .json and .txt matrix files; *Copy Matrix*
 puts the 3×3 on the clipboard. *OpenDRT Match* fits OpenDRT to the LUT and saves the
-result to your local preset library; *Presets* builds an OpenDRT DCTL from it. Settings
+result to your local preset library; *Presets* builds an OpenDRT DCTL from it (and
+*Select…* there removes several presets at once: click, shift-click, or filter and
+select all). Settings
 are remembered between sessions. Light and dark mode follow the system.
 
 *Chart* matches cameras with a colour chart. Drop a still with a ColorChecker Classic
