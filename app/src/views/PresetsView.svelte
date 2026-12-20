@@ -18,6 +18,89 @@
     excluded = s;
   }
 
+  // Select mode: pick several presets (click, shift-click for a range, or filter and
+  // Select All) and delete them in one go.
+  let selecting = $state(false);
+  let selected = $state<Set<string>>(new Set());
+  let filter = $state("");
+  let anchor = $state<number | null>(null);
+  const shown = $derived(
+    selecting && filter.trim()
+      ? list.filter((p) => (p.name + " " + p.source_lut).toLowerCase().includes(filter.trim().toLowerCase()))
+      : list,
+  );
+
+  function startSelecting() {
+    selecting = true;
+    selected = new Set();
+    filter = "";
+    anchor = null;
+    renaming = null;
+  }
+
+  function stopSelecting() {
+    selecting = false;
+    selected = new Set();
+    filter = "";
+  }
+
+  function pick(i: number, e: MouseEvent | KeyboardEvent) {
+    const s = new Set(selected);
+    const name = shown[i].name;
+    if (e.shiftKey && anchor !== null && anchor < shown.length) {
+      // Range from the last clicked row takes that row's state.
+      const on = s.has(shown[anchor].name);
+      const [a, b] = anchor < i ? [anchor, i] : [i, anchor];
+      for (let k = a; k <= b; k++) {
+        if (on) s.add(shown[k].name);
+        else s.delete(shown[k].name);
+      }
+    } else {
+      if (s.has(name)) s.delete(name);
+      else s.add(name);
+      anchor = i;
+    }
+    selected = s;
+  }
+
+  function selectAll(on: boolean) {
+    const s = new Set(selected);
+    for (const p of shown) {
+      if (on) s.add(p.name);
+      else s.delete(p.name);
+    }
+    selected = s;
+  }
+
+  async function removeSelected() {
+    const names = list.map((p) => p.name).filter((n) => selected.has(n));
+    if (!names.length) return;
+    const head = names.slice(0, 3).map((n) => `“${n}”`).join(", ");
+    const more = names.length > 3 ? ` and ${names.length - 3} more` : "";
+    const what = names.length === 1 ? head : `${names.length} presets (${head}${more})`;
+    if (!(await confirmAsk(`Remove ${what} from your preset library? This can't be undone.`, "Remove presets", `Remove ${names.length}`))) return;
+    const failed: string[] = [];
+    for (const n of names) {
+      try {
+        await api.presetRemove(n);
+      } catch (e) {
+        failed.push(`${n}: ${e}`);
+      }
+    }
+    await app.refreshPresets();
+    const gone = names.length - failed.length;
+    const ex = new Set(excluded);
+    for (const n of names) ex.delete(n);
+    excluded = ex;
+    selected = new Set(failed.map((f) => f.slice(0, f.indexOf(":"))));
+    if (gone) app.notify(`Removed ${gone} preset${gone === 1 ? "" : "s"}`);
+    if (failed.length) app.notify(`Couldn't remove: ${failed.join("; ")}`, "error");
+    if (!failed.length) stopSelecting();
+  }
+
+  const hiddenSelected = $derived([...selected].filter((n) => !shown.some((p) => p.name === n)).length);
+  const allShownSelected = $derived(shown.length > 0 && shown.every((p) => selected.has(p.name)));
+
   let renaming = $state<string | null>(null);
   let newName = $state("");
 
@@ -100,10 +183,25 @@
       Preset menu (so a LUT's tonescale can go on any look), and a P3-D65 2.6 power option (“DCI - 2.6 Power / P3-D65”) added to its Display Encoding Preset menu.
     </p>
     <div class="actions">
+      {#if list.length}<button class="btn" onclick={startSelecting} disabled={selecting}>Select…</button>{/if}
       <button class="btn" onclick={importFiles}><Icon name="plus" size={14} /> Import…</button>
-      <button class="btn primary" onclick={build} disabled={!chosen.length}><Icon name="export" size={14} /> Build OpenDRT DCTL…</button>
+      <button class="btn primary" onclick={build} disabled={!chosen.length || selecting}><Icon name="export" size={14} /> Build OpenDRT DCTL…</button>
     </div>
   </div>
+
+  {#if selecting && list.length}
+    <div class="selectbar card">
+      <input type="checkbox" checked={allShownSelected} onchange={() => selectAll(!allShownSelected)} aria-label="Select all shown" />
+      <input class="filter" type="search" placeholder="Filter by name or LUT" bind:value={filter} aria-label="Filter presets" />
+      <span class="muted num">{selected.size} selected{hiddenSelected ? ` (${hiddenSelected} hidden by the filter)` : ""}</span>
+      <button class="btn plain" onclick={() => selectAll(true)} disabled={allShownSelected}>Select {filter.trim() ? "shown" : "all"}</button>
+      <button class="btn plain" onclick={() => (selected = new Set())} disabled={!selected.size}>Select none</button>
+      <span class="spacer"></span>
+      <button class="btn danger" onclick={removeSelected} disabled={!selected.size}><Icon name="trash" size={14} /> Remove {selected.size || ""}…</button>
+      <button class="btn" onclick={stopSelecting}>Done</button>
+    </div>
+    <p class="faint small hint">Click presets to select them; shift-click selects a range.</p>
+  {/if}
 
   {#if !list.length}
     <div class="empty card">
@@ -114,10 +212,25 @@
     </div>
   {:else}
     <div class="group">
-      {#each list as p (p.name)}
-        <div class="row prow">
-          <input type="checkbox" checked={!excluded.has(p.name)} onchange={() => toggle(p.name)} aria-label="Include {p.name}" />
-          <div class="idx faint num">{excluded.has(p.name) ? "–" : chosen.indexOf(p) + 9}</div>
+      {#each shown as p, i (p.name)}
+        <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
+        <div
+          class="row prow"
+          class:picked={selecting && selected.has(p.name)}
+          class:pickable={selecting}
+          onclick={(e) => selecting && pick(i, e)}
+          onkeydown={(e) => selecting && (e.key === " " || e.key === "Enter") && (e.preventDefault(), pick(i, e))}
+          role={selecting ? "checkbox" : undefined}
+          aria-checked={selecting ? selected.has(p.name) : undefined}
+          tabindex={selecting ? 0 : undefined}
+        >
+          {#if selecting}
+            <input type="checkbox" checked={selected.has(p.name)} tabindex="-1" aria-hidden="true" onclick={(e) => e.preventDefault()} />
+            <div class="idx"></div>
+          {:else}
+            <input type="checkbox" checked={!excluded.has(p.name)} onchange={() => toggle(p.name)} aria-label="Include {p.name}" />
+            <div class="idx faint num">{excluded.has(p.name) ? "–" : chosen.indexOf(p) + 9}</div>
+          {/if}
           <div class="main">
             {#if renaming === p.name}
               <!-- svelte-ignore a11y_autofocus -->
@@ -143,13 +256,14 @@
             <div class="sub">grey {fmt(p.grey_nits)} nits</div>
           </div>
           {#if p.notes.length}<span class="flag" title={p.notes.join("\n")}><Icon name="info" /></span>{/if}
-          <div class="rowactions">
+          <div class="rowactions" class:hidden={selecting}>
             <button class="btn plain" title="Rename" onclick={() => ((renaming = p.name), (newName = p.name))}><Icon name="pencil" size={15} /></button>
             <button class="btn plain" title="Export to a file" onclick={() => exportOne(p.name)}><Icon name="export" size={15} /></button>
             <button class="btn plain danger" title="Remove" onclick={() => remove(p.name)}><Icon name="trash" size={15} /></button>
           </div>
         </div>
       {/each}
+      {#if selecting && !shown.length}<div class="row"><span class="muted">No presets match “{filter}”.</span></div>{/if}
     </div>
     <p class="faint small">Numbers on the left are the presets' Look Preset menu positions in the built DCTL (OpenDRT's own looks are 0–8); in the Tonescale Preset menu they come after OpenDRT's 13 tonescales, in the same order.</p>
   {/if}
@@ -217,6 +331,35 @@
   .rowactions {
     display: flex;
     gap: 0;
+  }
+  .rowactions.hidden {
+    visibility: hidden;
+  }
+  .pickable {
+    cursor: default;
+    user-select: none;
+  }
+  .picked {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  .selectbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    margin-bottom: 6px;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  .selectbar .filter {
+    width: 200px;
+  }
+  .spacer {
+    flex: 1;
+  }
+  .hint {
+    margin: 0 0 10px 12px;
   }
   .rowactions .btn {
     color: var(--label-2);

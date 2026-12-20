@@ -6,6 +6,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-21
+
+### Added
+- **Remove several presets at once** in the Preset Library: *Select…* turns on a selection
+  mode: click presets to select them, shift-click to select a range, filter by name or LUT
+  and *Select all* (or *Select shown*), then *Remove* them with one confirmation.
+
 ## [0.16.0] - 2026-12-20
 
 ### Added
