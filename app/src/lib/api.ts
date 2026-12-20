@@ -200,19 +200,9 @@ export interface AppInfo {
   presets_dir: string | null;
 }
 
-/** How the LUT's gray-axis cast is treated when matching OpenDRT (D33). */
-export type NeutralGray = "off" | "middle_gray" | "exposure" | "white_gain";
-/** Diffuse white (a 90% reflector), stops over 18% gray. */
-export const DIFFUSE_WHITE_STOPS = Math.log2(0.9 / 0.18);
-export interface WhiteGain {
-  stops: number;
-  duv: number;
-  /** Display-linear R, G, B gain (G = 1 unless scaled down for headroom). */
-  linear: [number, number, number];
-  /** Factor on all channels so no LUT output exceeds signal 1 (1 = none needed). */
-  headroom?: number;
-  /** The same on the encoded signal (pure power displays only). */
-  signal: [number, number, number] | null;
+/** Tone Tint (D50): log2 Bradford gains from D65 at one-stop levels (tsn_const 2^-9 … 1). */
+export interface ToneTint {
+  lg: [number, number, number][];
 }
 export interface GrayPoint {
   stops: number;
@@ -233,9 +223,8 @@ export interface MatchSettings {
   starts: number;
   creative_whites: number[];
   auto_freeze_brilliance: boolean;
-  neutral_gray: NeutralGray;
-  neutral_amount: number;
-  white_stops: number;
+  /** Carry the LUT's gray-axis tint as a Tone Tint (creative white then stays D65). */
+  tone_tint: boolean;
   threads: number;
 }
 export const defaultMatchSettings: MatchSettings = {
@@ -248,9 +237,7 @@ export const defaultMatchSettings: MatchSettings = {
   starts: 3,
   creative_whites: [2, 1, 3],
   auto_freeze_brilliance: true,
-  neutral_gray: "off",
-  neutral_amount: 1,
-  white_stops: DIFFUSE_WHITE_STOPS,
+  tone_tint: true,
   threads: 0,
 };
 export interface Score {
@@ -266,7 +253,7 @@ export interface OpenDrtMatch {
   input: InputSpace;
   output: OutputSpace;
   metric: Metric;
-  config: { grey_nits: number; grey_scale: number; look: Record<string, number> };
+  config: { grey_nits: number; grey_scale: number; look: Record<string, number>; tone_tint?: ToneTint | null };
   start: { look: number; tonescale: number; creative_white: number; description: string; score: number };
   stock: Score;
   best_preset: Score;
@@ -274,13 +261,10 @@ export interface OpenDrtMatch {
   samples_used: number;
   samples_total: number;
   frozen: string[];
-  /** The LUT's gray axis before correction, whole stops (absent in older reports). */
+  /** The LUT's gray axis, whole stops (absent in older reports). */
   gray_axis?: GrayPoint[];
-  /** The gray axis after the correction (empty when off). */
-  gray_axis_corrected?: GrayPoint[];
-  neutral_gray?: NeutralGray;
-  neutral_amount?: number;
-  white_gain?: WhiteGain | null;
+  /** The fitted OpenDRT's gray axis at the same exposures (absent in older reports). */
+  gray_axis_fitted?: GrayPoint[];
   safety: {
     finite_in_range: boolean;
     reversals: { colour: string; at_stops: number; drop_percent: number }[];

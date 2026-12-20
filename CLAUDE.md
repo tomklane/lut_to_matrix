@@ -28,7 +28,8 @@ crates/lutmatrix-core      all colour math, LUT I/O, fitting, DCTL generation. N
   src/sample.rs            Settings, hue ring, Pipeline (scene XYZ → LUT → display XYZ), measure()
   src/fit.rs               weighted / constrained least squares, Levenberg–Marquardt
   src/analysis.rs          analyze(): white modes, fit, stats, diagnostics, swatches
-  src/opendrt_match.rs     fit OpenDRT look parameters to a LUT
+  src/opendrt_match.rs     fit OpenDRT look parameters (+ Tone Tint, D50) to a LUT
+  src/gray_axis.rs         a LUT's gray axis (tint by level)
   src/preset_store.rs      the user's local preset library (app data folder)
   src/chart/               colour-chart matching (D38–D47): image reading (TIFF/EXR/PNG/
                            JPEG/DPX), chart detection + sampling, reference patches,

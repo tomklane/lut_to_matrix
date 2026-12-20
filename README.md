@@ -185,8 +185,7 @@ own output).
 ```sh
 lutmatrix opendrt fit --name "LUT Match My Look" "MyLook.cube"   # fit and save to your preset library
 lutmatrix opendrt fit --input arri_log_c3_awg3 --freeze brl "x.cube"
-lutmatrix opendrt fit --neutral-gray every-level "print.cube"   # remove the LUT's gray cast first
-lutmatrix opendrt fit --neutral-gray white-gain --white-stops 3 "look.cube"   # balance its white with a gain after the LUT
+lutmatrix opendrt fit --no-tone-tint "print.cube"           # no Tone Tint: grays only get a creative white
 lutmatrix opendrt presets list                               # also: show, remove, import, export, path
 lutmatrix opendrt build -o OpenDRT_LUTmatch.dctl            # OpenDRT + every preset in your library
 lutmatrix opendrt build --preset "LUT Match My Look" -o MyLook.dctl
@@ -214,7 +213,7 @@ lutmatrix chart still.tif --model nodes                      # linear node Gain 
 
 ```sh
 lutmatrix batch luts/* --check-only          # measure and sort each LUT, name and check the pairs
-lutmatrix batch --negative negs/*.cube --print prints/*.dat --full full/*.dat --neutral-gray white-gain --save
+lutmatrix batch --negative negs/*.cube --print prints/*.dat --full full/*.dat --save
 ```
 
 Each LUT is measured to tell a negative (camera log → film log), a print (film log →
@@ -227,7 +226,12 @@ its file name (or `FilmLog`), the print's from `stock-names.json` in your data f
 a, b, c….
 
 `fit` adjusts every OpenDRT v1.1.0 look parameter and the Display Grey Luminance so that
-OpenDRT (DaVinci Wide Gamut / Intermediate in, the LUT's display out) reproduces the LUT.
+OpenDRT (DaVinci Wide Gamut / Intermediate in, the LUT's display out) reproduces the LUT. The
+LUT's gray tint (warm highlights, cool shadows, a print's split tone…) is carried by the
+preset's **Tone Tint**: a white balance that follows the displayed level, applied right
+after Creative White. The built DCTL has a Tone Tint menu (USE LOOK PRESET, Off, every
+preset's tint) and a Tone Tint Amount slider, so a LUT's tint can go on any look and
+tonescale, or come off.
 The report compares the stock Standard look, the best unmodified preset and the fit, and
 runs safety checks (output range, luminance never falling as exposure rises, smoothness).
 

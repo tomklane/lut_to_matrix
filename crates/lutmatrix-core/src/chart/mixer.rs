@@ -79,9 +79,9 @@ impl Mixer {
         let rows: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| m[(r, c)]));
         let mut x = Mixer { rows, space, preserve_luminance };
         if preserve_luminance {
-            for r in 0..3 {
-                let off: f64 = (0..3).filter(|&c| c != r).map(|c| x.rows[r][c]).sum();
-                x.rows[r][r] = 1.0 - off;
+            for (r, row) in x.rows.iter_mut().enumerate() {
+                let off: f64 = (0..3).filter(|&c| c != r).map(|c| row[c]).sum();
+                row[r] = 1.0 - off;
             }
         }
         x

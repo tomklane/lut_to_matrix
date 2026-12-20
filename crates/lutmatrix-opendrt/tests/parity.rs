@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lutmatrix_opendrt::{
-    Config, DisplayGamut, Eotf, InputGamut, InputOetf, LookParams, OpenDrt, Presets, DCTL_SOURCE,
+    Config, DisplayGamut, Eotf, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -347,36 +347,50 @@ fn lut_match_dctl_matches_port() {
     };
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
     let mut presets = Vec::new();
-    for (name, grey) in [("LUT Match One", 6.3f32), ("LUT Match Two", 14.7)] {
+    for (name, grey, tinted) in [("LUT Match One", 6.3f32, true), ("LUT Match Two", 14.7, false), ("LUT Match Three", 9.1, true)] {
         let mut a = LookParams::preset(rng.index(9)).unwrap().to_array();
         for (k, info) in LookParams::info().iter().enumerate() {
             let v = info.min + rng.next() * (info.max - info.min);
             a[k] = if info.kind == lutmatrix_opendrt::Kind::Float { v } else { v.round() };
         }
-        presets.push(LutMatchPreset { name: name.into(), look: LookParams::from_array(&a), grey_nits: grey, source: "test".into() });
+        // A tint that changes with level (log2 cone gains up to ±0.15).
+        let tone_tint = tinted.then(|| ToneTint { lg: std::array::from_fn(|_| std::array::from_fn(|_| 0.3 * rng.next() - 0.15)) });
+        presets.push(LutMatchPreset { name: name.into(), look: LookParams::from_array(&a), grey_nits: grey, source: "test".into(), tone_tint });
     }
+    let tints: Vec<ToneTint> = presets.iter().filter_map(|p| p.tone_tint).collect();
     let dctl = lut_match_dctl(&presets, "test build").unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("opendrt_lutmatch");
     std::fs::create_dir_all(&dir).unwrap();
     let (exe, _) = build_harness(&cxx, &dir, &dctl);
     let mut cases = Vec::new();
-    for look in 0..11 {
+    for look in 0..12 {
         for tonescale in [0, 4, 11] {
-            for display_encoding in [0, 6, 9] {
+            for display_encoding in [0, 4, 5, 6, 9] {
                 for slider in [10.0f32, 7.0] {
-                    let p = Presets { look, tonescale, display_encoding, ..Presets::default() };
-                    let mut case = if look < 9 {
-                        preset_case(String::new(), p, |c| c.grey_nits = slider)
-                    } else {
-                        let mut c = preset_case(String::new(), Presets { look: 0, ..p }, |_| {});
-                        c.cfg = presets[look - 9].config(&p, slider).unwrap();
-                        c.cpp[0].1 = look as f64;
-                        c.cpp.retain(|(k, _)| k != "tn_Lg");
-                        c.cpp.push(("tn_Lg".into(), slider as f64));
-                        c
-                    };
-                    case.name = format!("look {look} tonescale {tonescale} encoding {display_encoding} slider {slider}");
-                    cases.push(case);
+                    // Tone Tint menu: USE LOOK PRESET, Off, each tint; amount 1 or 0.4.
+                    for (tt, amt) in [(0usize, 1.0f32), (1, 1.0), (2, 1.0), (3, 0.4)] {
+                        let p = Presets { look, tonescale, display_encoding, ..Presets::default() };
+                        let mut case = if look < 9 {
+                            preset_case(String::new(), p, |c| c.grey_nits = slider)
+                        } else {
+                            let mut c = preset_case(String::new(), Presets { look: 0, ..p }, |_| {});
+                            c.cfg = presets[look - 9].config(&p, slider).unwrap();
+                            c.cpp[0].1 = look as f64;
+                            c.cpp.retain(|(k, _)| k != "tn_Lg");
+                            c.cpp.push(("tn_Lg".into(), slider as f64));
+                            c
+                        };
+                        match tt {
+                            0 => {}
+                            1 => case.cfg.tone_tint = None,
+                            k => case.cfg.tone_tint = Some(tints[k - 2]),
+                        }
+                        case.cfg.tone_tint_amount = amt;
+                        case.cpp.push(("_tt".into(), tt as f64));
+                        case.cpp.push(("_tt_amt".into(), amt as f64));
+                        case.name = format!("look {look} tonescale {tonescale} encoding {display_encoding} slider {slider} tint {tt} amount {amt}");
+                        cases.push(case);
+                    }
                 }
             }
         }

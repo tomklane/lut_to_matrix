@@ -267,7 +267,7 @@ pub fn run(
 pub fn csv(results: &[PairResult]) -> String {
     let mut s = String::from(
         "name,negative,print,gray_nits,check,stock_mean,best_preset_mean,fitted_mean,fitted_p95,fitted_gray,\
-         grey_nits,start,safety_ok,neutral_gray,error\n",
+         grey_nits,start,safety_ok,tone_tint,error\n",
     );
     let q = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
     for r in results {
@@ -288,7 +288,7 @@ pub fn csv(results: &[PairResult]) -> String {
             f(m.map(|m| m.config.grey_nits as f64)),
             q(m.map_or("", |m| m.start.description.as_str())),
             m.map_or(String::new(), |m| m.safety.ok().to_string()),
-            m.map_or(String::new(), |m| m.neutral_gray.label().to_string()),
+            m.map_or(String::new(), |m| if m.config.tone_tint.is_some() { "on" } else { "off" }.to_string()),
             q(r.error.as_deref().unwrap_or("")),
         ));
     }

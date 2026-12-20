@@ -5,12 +5,11 @@ mod chart;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use lutmatrix_core::analysis::{analyze_with, Analysis, Reference, Severity};
 use lutmatrix_core::dctl;
 use lutmatrix_core::detect::{detect, Confidence, Detection, Guess};
 use lutmatrix_core::difference::Metric;
-use lutmatrix_core::gray_axis::{NeutralGray, DIFFUSE_WHITE_STOPS};
 use lutmatrix_core::lut::Lut;
 use lutmatrix_core::math::{Cat, Mat3};
 use lutmatrix_core::opendrt_match::{match_opendrt, MatchSettings, OpenDrtMatch};
@@ -65,25 +64,6 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum NeutralArg {
-    Off,
-    MiddleGray,
-    EveryLevel,
-    WhiteGain,
-}
-
-impl From<NeutralArg> for NeutralGray {
-    fn from(a: NeutralArg) -> Self {
-        match a {
-            NeutralArg::Off => NeutralGray::Off,
-            NeutralArg::MiddleGray => NeutralGray::MiddleGray,
-            NeutralArg::EveryLevel => NeutralGray::Exposure,
-            NeutralArg::WhiteGain => NeutralGray::WhiteGain,
-        }
-    }
 }
 
 /// The LUT's input and output spaces (detected unless overridden).
@@ -168,13 +148,9 @@ struct BatchArgs {
     /// quick, standard or thorough.
     #[arg(long, default_value = "standard")]
     effort: String,
-    /// See `opendrt fit --neutral-gray`.
-    #[arg(long, value_enum, default_value_t = NeutralArg::Off)]
-    neutral_gray: NeutralArg,
-    #[arg(long, default_value_t = 1.0)]
-    neutral_amount: f64,
-    #[arg(long, default_value_t = DIFFUSE_WHITE_STOPS)]
-    white_stops: f64,
+    /// See `opendrt fit --no-tone-tint`.
+    #[arg(long)]
+    no_tone_tint: bool,
     /// Keep brilliance at the start preset.
     #[arg(long)]
     freeze_brilliance: bool,
@@ -236,19 +212,10 @@ enum OdrtCmd {
         /// Do not refit with brilliance frozen when luminance falls with exposure.
         #[arg(long)]
         no_auto_freeze: bool,
-        /// Remove the LUT's gray-axis cast before matching: "every-level" white-balances
-        /// each luminance level to D65, "middle-gray" applies the 18% gray's balance to
-        /// everything, "white-gain" balances the LUT's white with one linear gain after the
-        /// LUT (like a Gain node; see --white-stops).
-        #[arg(long, value_enum, default_value_t = NeutralArg::Off)]
-        neutral_gray: NeutralArg,
-        /// Strength of --neutral-gray, 0–1 (0.5 keeps half the cast).
-        #[arg(long, default_value_t = 1.0)]
-        neutral_amount: f64,
-        /// White for --neutral-gray white-gain, stops over 18% gray (default 2.32 = diffuse
-        /// white, a 90% reflector).
-        #[arg(long, default_value_t = DIFFUSE_WHITE_STOPS)]
-        white_stops: f64,
+        /// Don't carry the LUT's gray-axis tint as a Tone Tint (then OpenDRT's grays can
+        /// only take a creative white, and the creative whites D65/D75/D60 are searched).
+        #[arg(long)]
+        no_tone_tint: bool,
         /// Also write the full fit report to this file.
         #[arg(long, short)]
         out: Option<PathBuf>,
@@ -508,15 +475,18 @@ fn print_match(m: &OpenDrtMatch) {
         println!("  {:<15} {}", "Frozen", m.frozen.join(", "));
     }
     if !m.gray_axis.is_empty() {
-        let fix = match m.neutral_gray {
-            NeutralGray::Off => "neutralize gray off".to_string(),
-            g => format!("neutralize gray {}, {:.0}%", g.label(), 100.0 * m.neutral_amount),
+        let tint = if m.config.tone_tint.is_some() { "Tone Tint on" } else { "Tone Tint off" };
+        println!("  {:<15} cast from D65 by exposure, Δu′v′: the LUT, then the fitted OpenDRT ({tint})", "Gray axis");
+        let row = |pts: &[lutmatrix_core::gray_axis::GrayPoint], f: &dyn Fn(&lutmatrix_core::gray_axis::GrayPoint) -> String| {
+            pts.iter().map(f).collect::<Vec<_>>().join(" ")
         };
-        println!("  {:<15} LUT's cast from D65 by exposure, Δu′v′ ({fix})", "Gray axis");
-        let row = |f: &dyn Fn(&lutmatrix_core::gray_axis::GrayPoint) -> String| m.gray_axis.iter().map(f).collect::<Vec<_>>().join(" ");
-        println!("  {:<15}   stops {}", "", row(&|p| format!("{:>6}", format!("{:+}", p.stops))));
-        println!("  {:<15}   Δu′v′ {}", "", row(&|p| format!("{:>6.4}", p.duv)));
-        println!("  {:<15}   cast  {}", "", row(&|p| format!("{:>6}", short_cast(p.cast()))));
+        println!("  {:<15}   stops {}", "", row(&m.gray_axis, &|p| format!("{:>6}", format!("{:+}", p.stops))));
+        println!("  {:<15}   LUT   {}", "", row(&m.gray_axis, &|p| format!("{:>6.4}", p.duv)));
+        println!("  {:<15}   cast  {}", "", row(&m.gray_axis, &|p| format!("{:>6}", short_cast(p.cast()))));
+        if m.gray_axis_fitted.len() == m.gray_axis.len() {
+            println!("  {:<15}   ODRT  {}", "", row(&m.gray_axis_fitted, &|p| format!("{:>6.4}", p.duv)));
+            println!("  {:<15}   cast  {}", "", row(&m.gray_axis_fitted, &|p| format!("{:>6}", short_cast(p.cast()))));
+        }
     }
     let s = &m.safety;
     println!(
@@ -623,9 +593,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         regularization: a.reg,
         freeze: if a.freeze_brilliance { vec!["brl".into()] } else { Vec::new() },
         auto_freeze_brilliance: !a.freeze_brilliance,
-        neutral_gray: a.neutral_gray.into(),
-        neutral_amount: a.neutral_amount,
-        white_stops: a.white_stops,
+        tone_tint: !a.no_tone_tint,
         ..MatchSettings::default()
     };
     let store = if a.save {
@@ -716,15 +684,10 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             iterations,
             starts,
             no_auto_freeze,
-            neutral_gray,
-            neutral_amount,
-            white_stops,
+            no_tone_tint,
             out,
             json,
         } => {
-            if !(0.0..=1.0).contains(&neutral_amount) {
-                return Err("--neutral-amount must be between 0 and 1".into());
-            }
             let lut = Lut::load(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let (input, output, _) = spaces.resolve(&lut)?;
             let preset_name = name.clone().unwrap_or_else(|| {
@@ -740,9 +703,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 max_iterations: iterations,
                 starts,
                 auto_freeze_brilliance: !no_auto_freeze,
-                neutral_gray: neutral_gray.into(),
-                neutral_amount,
-                white_stops,
+                tone_tint: !no_tone_tint,
                 ..MatchSettings::default()
             };
             let m = match_opendrt(&lut, lut.filename.clone(), input, output, &settings).map_err(|e| e.to_string())?;

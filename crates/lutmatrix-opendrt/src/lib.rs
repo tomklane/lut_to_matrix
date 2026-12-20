@@ -11,6 +11,9 @@
 //! - [`OpenDrt`]: the transform for one [`Config`], with the per-frame constants
 //!   precomputed.
 //! - [`writer::lut_match_dctl`]: the DCTL with extra "LUT Match" look presets.
+//! - [`ToneTint`]: an addition that is not in stock OpenDRT (a level-dependent white
+//!   balance after Creative White; `None` in every stock configuration), mirrored
+//!   operation for operation by the DCTLs the writer produces (DECISIONS.md D50).
 //!
 //! Not ported: the tonescale overlay (`crv_enable`), which only draws a curve on screen.
 
@@ -21,6 +24,7 @@ pub mod writer;
 
 pub use params::{
     Config, ADDED_DISPLAY_ENCODINGS, DisplayGamut, Eotf, InputGamut, InputOetf, Kind, LookParams, ParamInfo, Presets, ToneParams,
+    ToneTint, TONE_TINT_LO, TONE_TINT_POINTS,
 };
 pub use transform::OpenDrt;
 

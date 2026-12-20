@@ -121,11 +121,6 @@
 
   const effort = $derived(app.match.max_iterations <= 60 ? "Quick" : app.match.max_iterations >= 250 ? "Thorough" : "Standard");
   const perPair = $derived(effort === "Quick" ? 2.5 : effort === "Thorough" ? 12 : 6);
-  const neutral = $derived(
-    ({ off: "off", middle_gray: "middle gray", exposure: "every level", white_gain: "white gain" } as Record<string, string>)[
-      app.match.neutral_gray
-    ] ?? "off",
-  );
   function duration(s: number) {
     if (s < 90) return `${Math.max(1, Math.round(s))} s`;
     if (s < 5400) return `${Math.round(s / 60)} min`;
@@ -362,7 +357,7 @@
     <div class="row">
       <div class="label">
         Matching settings
-        <div class="sub">From OpenDRT Match: neutralize gray {neutral}{app.match.neutral_gray !== "off" ? ` ${Math.round(app.match.neutral_amount * 100)}%` : ""} · effort {effort.toLowerCase()} · smoothing {app.match.regularization === 0 ? "off" : app.match.regularization}</div>
+        <div class="sub">From OpenDRT Match: tone tint {app.match.tone_tint ? "on" : "off"} · effort {effort.toLowerCase()} · smoothing {app.match.regularization === 0 ? "off" : app.match.regularization}</div>
       </div>
       <div class="value"><button class="btn plain" onclick={() => (app.view = "opendrt")}>Change…</button></div>
     </div>

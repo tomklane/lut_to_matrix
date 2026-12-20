@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use lutmatrix_opendrt::writer::{sanitize_name, LutMatchPreset};
-use lutmatrix_opendrt::{Config, LookParams};
+use lutmatrix_opendrt::{Config, LookParams, ToneTint};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -57,6 +57,9 @@ pub struct StoredPreset {
     pub look: LookParams,
     /// Fitted Display Grey Luminance, nits.
     pub grey_nits: f32,
+    /// The preset's Tone Tint (D50); none for presets fitted before 0.13 or to a chart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_tint: Option<ToneTint>,
     /// The full fit report, when fitted by this app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<OpenDrtMatch>,
@@ -83,6 +86,7 @@ impl StoredPreset {
             source_lut: source_lut.into(),
             look,
             grey_nits,
+            tone_tint: None,
             report: None,
             chart: None,
         })
@@ -102,6 +106,7 @@ impl StoredPreset {
         let lut = m.lut_name.clone().unwrap_or_default();
         let default = format!("LUT Match {}", stem(&lut));
         let mut p = StoredPreset::new(name.unwrap_or(&default), &lut, m.config.look, m.config.grey_nits * m.config.grey_scale)?;
+        p.tone_tint = m.config.tone_tint;
         p.report = Some(m.clone());
         Ok(p)
     }
@@ -112,7 +117,13 @@ impl StoredPreset {
 
     /// For the DCTL writer.
     pub fn to_writer(&self) -> LutMatchPreset {
-        LutMatchPreset { name: self.name.clone(), look: self.look, grey_nits: self.grey_nits, source: self.source_lut.clone() }
+        LutMatchPreset {
+            name: self.name.clone(),
+            look: self.look,
+            grey_nits: self.grey_nits,
+            source: self.source_lut.clone(),
+            tone_tint: self.tone_tint,
+        }
     }
 }
 

@@ -6,6 +6,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-19
+
+### Added
+- **Tone Tint** for OpenDRT LUT Match presets (DECISIONS D50): the LUT's gray tint at
+  every level (a print's warm highlights and cool shadows, any white) is fitted and
+  carried as a level-dependent white balance right after Creative White. The built
+  OpenDRT DCTL gets a **Tone Tint** menu (USE LOOK PRESET, Off, every preset's tint) and a
+  **Tone Tint Amount** slider, so a LUT's tint can be put on any look and tonescale, or
+  taken off. On by default; creative white then stays D65. CLI: `--no-tone-tint`.
+- The OpenDRT match report shows the fitted OpenDRT's gray axis next to the LUT's.
+
+### Removed
+- **Neutralize Gray** (Off / Middle gray / Every level / White gain, and its amount and
+  white level): the LUT is now always matched as it is, its gray tint going into the
+  Tone Tint. CLI: `--neutral-gray`, `--neutral-amount`, `--white-stops`. Saved reports
+  and presets from earlier versions still load.
+
 ## [0.12.0] - 2026-11-07
 
 ### Added
