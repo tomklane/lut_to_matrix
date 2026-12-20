@@ -190,7 +190,8 @@ enum OdrtCmd {
         file: PathBuf,
         #[command(flatten)]
         spaces: SpaceOpts,
-        /// Preset name (default: "LUT Match <LUT name>").
+        /// Preset name (default: the batch's name for the LUT, e.g. FilmLog_2393v2, from your
+        /// stock names; else the file name).
         #[arg(long)]
         name: Option<String>,
         /// Overwrite a preset of the same name.
@@ -226,6 +227,10 @@ enum OdrtCmd {
         /// How hard Hue Shaping is kept from adding noise: 0 off, 1 default, 2 stricter.
         #[arg(long, default_value_t = 1.0)]
         hue_shape_noise: f64,
+        /// Never let brightness noise exceed this many times the LUT's (1.2, 1.1 or 1.0;
+        /// checked on 3,000 colours from −6 to +2 stops). Costs match; fits take minutes.
+        #[arg(long)]
+        noise_cap: Option<f64>,
         /// Don't refit away folds (places where neighbouring colours swap order) that the
         /// fit leaves.
         #[arg(long)]
@@ -269,7 +274,8 @@ enum PresetCmd {
     /// older Python-tool fit).
     Import {
         files: Vec<PathBuf>,
-        /// Name for each file, in order (default: the name in the file or "LUT Match <LUT>").
+        /// Name for each file, in order (default: the name in the file, else the batch's name
+        /// for its LUT).
         #[arg(long = "name")]
         names: Vec<String>,
         /// Overwrite presets of the same name.
@@ -711,6 +717,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             no_tone_tint,
             no_hue_shape,
             hue_shape_noise,
+            noise_cap,
             no_fold_guard,
             out,
             json,
@@ -718,8 +725,8 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             let lut = Lut::load(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let (input, output, _) = spaces.resolve(&lut)?;
             let preset_name = name.clone().unwrap_or_else(|| {
-                let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                format!("LUT Match {stem}")
+                let file_name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                lutmatrix_core::preset_store::auto_preset_name(&file_name)
             });
             if !no_save && !replace && store.get(&preset_name).is_ok() {
                 return Err(format!("a preset called '{preset_name}' is already in your library; use --replace or --name"));
@@ -733,6 +740,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 tone_tint: !no_tone_tint,
                 hue_shape: !no_hue_shape,
                 hue_shape_noise,
+                noise_cap,
                 fold_guard: !no_fold_guard,
                 ..MatchSettings::default()
             };

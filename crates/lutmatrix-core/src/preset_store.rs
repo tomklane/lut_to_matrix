@@ -106,10 +106,10 @@ impl StoredPreset {
         Ok(p)
     }
 
-    /// From an `opendrt fit` result; `name` defaults to "LUT Match <LUT name>".
+    /// From an `opendrt fit` result; `name` defaults to [`auto_preset_name`].
     pub fn from_match(m: &OpenDrtMatch, name: Option<&str>) -> Result<Self, StoreError> {
         let lut = m.lut_name.clone().unwrap_or_default();
-        let default = format!("LUT Match {}", stem(&lut));
+        let default = auto_preset_name(&lut);
         let mut p = StoredPreset::new(name.unwrap_or(&default), &lut, m.config.look, m.config.grey_nits * m.config.grey_scale)?;
         p.tone_tint = m.config.tone_tint;
         p.hue_shape = m.config.hue_shape;
@@ -132,6 +132,15 @@ impl StoredPreset {
             hue_shape: self.hue_shape,
         }
     }
+}
+
+/// The automatic name for a preset fitted to the LUT file `file`: the name the batch gives
+/// it as a full LUT (the user's stock names, e.g. "FilmLog_2393v2"), else its file name
+/// without extension.
+pub fn auto_preset_name(file: &str) -> String {
+    use crate::film::{Stage, StockNames};
+    let names = StockNames::default_path().and_then(|p| StockNames::load(&p).ok()).unwrap_or_default();
+    names.name_for(Stage::Full, file)
 }
 
 fn stem(file: &str) -> String {
@@ -170,7 +179,7 @@ pub fn import_file(path: &Path, name: Option<&str>) -> Result<StoredPreset, Stor
             }
         }
         let lut = v["lut"].as_str().unwrap_or("").to_string();
-        let default = format!("LUT Match {}", stem(&lut));
+        let default = auto_preset_name(&lut);
         return StoredPreset::new(name.unwrap_or(&default), &lut, look, grey.ok_or_else(|| bad("no tn_Lg".into()))?);
     }
     Err(bad("unrecognised contents".into()))
@@ -334,13 +343,22 @@ mod tests {
     }
 
     #[test]
+    fn auto_names_like_the_batch() {
+        // The built-in rule for full LUTs (stock names only add print names).
+        let n = auto_preset_name("LogC34_Look4-N_gn_V2_Profile_To_DciP3_2-6_G1_Og1_P1_LumToZero.cube");
+        assert!(n.starts_with("FilmLog_"), "{n}");
+        assert_eq!(auto_preset_name("My Show LUT.cube"), "My Show LUT");
+    }
+
+    #[test]
     fn imports_python_fits_and_round_trips() {
         let dir = tmp("import");
         std::fs::create_dir_all(&dir).unwrap();
         let py = dir.join("fit.json");
         std::fs::write(&py, r#"{"lut": "x.cube", "params": {"_tn_con": 1.2, "_cwp": 3, "tn_Lg": 7.5}}"#).unwrap();
         let p = import_file(&py, None).unwrap();
-        assert_eq!((p.name.as_str(), p.look.tn_con, p.look.cwp, p.grey_nits), ("LUT Match x", 1.2, 3.0, 7.5));
+        // Named as the batch would name the LUT: its file name here (no stock-name rule).
+        assert_eq!((p.name.as_str(), p.look.tn_con, p.look.cwp, p.grey_nits), ("x", 1.2, 3.0, 7.5));
         let s = PresetStore::at(dir.join("store"));
         let path = s.save(&p, false).unwrap();
         let back = import_file(&path, Some("Renamed")).unwrap();

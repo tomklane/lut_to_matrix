@@ -22,6 +22,29 @@
     app.match.freeze = v === "frozen" ? ["brl"] : [];
     app.match.auto_freeze_brilliance = v === "auto";
   }
+  // Noise levels (D55): the first three hold typical noise back (they act through Hue
+  // Shaping); the last three cap the worst colour's brightness noise against the LUT's.
+  type NoiseLevel = "off" | "balanced" | "quieter" | "plus20" | "plus10" | "lut";
+  const noiseLevels: { id: NoiseLevel; label: string; hint: string; shaping: number; cap: number | null; shapeOnly?: boolean }[] = [
+    { id: "off", label: "Off", hint: "No noise check: closest match", shaping: 0, cap: null },
+    { id: "balanced", label: "Balanced", hint: "Keeps Hue Shaping from adding noise; typical noise about the LUT's", shaping: 1, cap: null, shapeOnly: true },
+    { id: "quieter", label: "Quieter", hint: "Pushes typical noise a little under the LUT's; a few colours can still be noisier", shaping: 2, cap: null, shapeOnly: true },
+    { id: "plus20", label: "At most +20%", hint: "No colour gets more than 20% more brightness noise than the LUT gives it. Costs some match; fits take about a minute", shaping: 1, cap: 1.2 },
+    { id: "plus10", label: "At most +10%", hint: "No colour gets more than 10% more brightness noise than the LUT. Costs more match; fits take a minute or two", shaping: 1, cap: 1.1 },
+    { id: "lut", label: "No more than the LUT", hint: "No colour gets more brightness noise than the LUT gives it. Costs the most match; fits take a few minutes", shaping: 1, cap: 1.0 },
+  ];
+  function getNoise(): NoiseLevel {
+    const cap = app.match.noise_cap ?? null;
+    if (cap !== null) return cap <= 1.0 ? "lut" : cap <= 1.1 ? "plus10" : "plus20";
+    const k = app.match.hue_shape_noise;
+    return k <= 0 ? "off" : k >= 2 ? "quieter" : "balanced";
+  }
+  function setNoise(id: NoiseLevel) {
+    const l = noiseLevels.find((x) => x.id === id)!;
+    app.match.hue_shape_noise = l.shaping;
+    app.match.noise_cap = l.cap;
+  }
+
   type Effort = "quick" | "standard" | "thorough";
   const efforts: Record<Effort, [number, number]> = { quick: [40, 2], standard: [150, 3], thorough: [300, 4] };
   function getEffort(): Effort {
@@ -198,24 +221,24 @@
         </div>
         <div class="value"><Toggle bind:checked={app.match.hue_shape} label="Hue Shaping" /></div>
       </div>
-      {#if app.match.hue_shape}
-        <div class="row">
-          <div class="label">
-            Noise limit<div class="sub">Keep Hue Shaping from making footage noisier than the LUT, at a small cost in match</div>
-          </div>
-          <div class="value">
-            <Segmented
-              bind:value={app.match.hue_shape_noise}
-              label="Noise limit"
-              options={[
-                { value: 0, label: "Off" },
-                { value: 1, label: "Normal" },
-                { value: 2, label: "Strict" },
-              ]}
-            />
+      <div class="row">
+        <div class="label">
+          Noise<div class="sub">
+            {#if !app.match.hue_shape && noiseLevels.find((l) => l.id === getNoise())?.shapeOnly}
+              Works through Hue Shaping, which is off; choose an "At most" level to cap noise without it
+            {:else}
+              {noiseLevels.find((l) => l.id === getNoise())?.hint}
+            {/if}
           </div>
         </div>
-      {/if}
+        <div class="value">
+          <select bind:value={getNoise, setNoise} aria-label="Noise">
+            {#each noiseLevels as l (l.id)}
+              <option value={l.id} disabled={!app.match.hue_shape && l.shapeOnly}>{l.label}</option>
+            {/each}
+          </select>
+        </div>
+      </div>
       <div class="row">
         <div class="label">Effort</div>
         <div class="value">

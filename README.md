@@ -238,8 +238,18 @@ by smooth curves around the hue circle, faded out towards neutral, for shadows a
 highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
 hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
 Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
-A **noise limit** keeps it from making footage noisier than the LUT (Off / Normal /
-Strict, `--hue-shape-noise 0/1/2`); the report compares the fit's noise with the LUT's.
+The **Noise** setting compares how much camera noise the fit and the LUT each give every
+low-chroma colour (3,000 colours, −6 to +2 stops), and the report shows the result:
+- *Off*: closest match.
+- *Balanced* (default) and *Quieter*: keep Hue Shaping from adding noise; typical noise
+  about the LUT's, or a little under (`--hue-shape-noise 1` / `2`).
+- *At most +20%*, *At most +10%*, *No more than the LUT*: no colour gets more brightness
+  noise than that, against the LUT (`--noise-cap 1.2` / `1.1` / `1.0`). These cost match
+  (on a print LUT: mean ΔE2000 1.80 / 2.17 / 3.08 against 1.57) and fits take minutes;
+  they work with Hue Shaping off too.
+
+Presets are named as the batch names a full LUT (your stock names, e.g.
+`FilmLog_2393v2`), else after the LUT file; the name can be changed before saving.
 The report compares the stock Standard look, the best unmodified preset and the fit, and
 runs safety checks (output range, luminance never falling as exposure rises, smoothness,
 no folds). A **fold** is a place where neighbouring colours swap order, which shows as an

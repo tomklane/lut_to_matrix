@@ -89,10 +89,6 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
 
-fn stem(path: &str) -> String {
-    Path::new(path).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
 /* ---------- app info and catalog ---------- */
 
 #[derive(Serialize)]
@@ -375,7 +371,8 @@ fn presets_list() -> CmdResult<PresetList> {
 
 #[tauri::command]
 fn default_preset_name(path: String) -> String {
-    format!("LUT Match {}", stem(&path))
+    // As the batch names a full LUT (the stock names), else the file name.
+    lutmatrix_core::preset_store::auto_preset_name(&file_name(&path))
 }
 
 #[tauri::command]

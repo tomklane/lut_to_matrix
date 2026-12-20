@@ -977,3 +977,32 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   covers 13 looks × 5 tonescales (two stock, ACES-2.0, two LUT tonescales) × 5 display
   encodings × both grey sliders × Tone Tint / Hue Shaping menu settings: 3250 cases,
   identical.
+
+## D55 — Noise caps (user request 2026-12-20)
+- The user asked for noise "less than or equal to the LUT". For a per-pixel transform,
+  noise is amplified exactly as image detail is, so equal noise everywhere means equal
+  local contrast everywhere, i.e. matching the LUT exactly. The excess left after D53 is
+  where OpenDRT can't follow the LUT's contrast (dark blues the print crushes, bright
+  cyan-blues, very dark neutrals it strips of colour), and it is larger without Hue
+  Shaping. Also tried: fitting the LUT's noise response two-sidedly (log ratio): best match
+  yet (1.48, gray 0.12) but noise spread both ways (95th percentile 1.43×); Hue Shaping
+  driven by a noise-free neighbourhood (the coupling removed): no change (1.22× vs 1.17×),
+  confirming Hue Shaping is no longer the source.
+- **Caps** on brightness noise only, as a setting (`noise_cap`: 1.2, 1.1, 1.0; None by
+  default). The fold guard's loop (D51) checks the noise report's grid (72 hues × 5–50 %
+  chroma and neutral × −6…+2 stops, inside the LUT's domain) each round; grid points
+  above the cap less 0.01 join a penalty set, refitted with 20·max(0, ratio − (cap − 0.01))
+  per point, doubling after the fourth round, up to 14 rounds; the result kept is the one
+  with the fewest folds, then the least noise above the cap, then the lowest error. Folds
+  come first: where the cap can only be met by folding (seen on a synthetic LUT), the fit
+  keeps the closest and a note says so (tolerance 1 %). Colour noise is not capped:
+  capping it too gave mean 5.66 on the print LUT (its worst, 2.3–2.8×, is in deep-shadow
+  neutrals with or without Hue Shaping). Escalating harder when a round stalls made the
+  1.0 cap worse (3.51 vs 3.08) and was dropped.
+- **Print LUT** (LogC3 → P3-D65 2.6): cap 1.2: mean 1.80, gray 0.55, brightness 1.10× /
+  worst 1.20×, 50 s; 1.1: 2.17, 0.74, 1.02× / 1.10×, 74 s; 1.0: 3.08, 1.47, 0.95× / 1.00×,
+  136 s; default (Balanced) 1.57, 0.33, 1.17× / 1.52×.
+- **App:** one Noise menu: Off, Balanced (`hue_shape_noise` 1, was "Normal"), Quieter (2,
+  was "Strict"), At most +20 %, At most +10 %, No more than the LUT (each with
+  `hue_shape_noise` 1 and the cap). Balanced and Quieter act through Hue Shaping; the
+  caps also without it.

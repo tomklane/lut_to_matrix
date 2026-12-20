@@ -76,6 +76,11 @@ pub struct MatchSettings {
     /// Keep Hue Shaping from adding noise (D53): 0 off; 1 (default) holds the fit's
     /// brightness and colour noise near the LUT's on low-chroma colours from −6 to +3 stops.
     pub hue_shape_noise: f64,
+    /// Cap on brightness noise (D55): no colour of the noise report's grid may render the
+    /// camera's noise brighter-noisier than this many times the LUT does (1.2, 1.1, 1.0).
+    /// None: no cap. Works with Hue Shaping on or off; fits take a few minutes.
+    #[serde(default)]
+    pub noise_cap: Option<f64>,
     /// Refit away any fold the fit leaves (D51).
     pub fold_guard: bool,
     /// Worker threads (0 = all cores).
@@ -97,6 +102,7 @@ impl Default for MatchSettings {
             tone_tint: true,
             hue_shape: true,
             hue_shape_noise: 1.0,
+            noise_cap: None,
             fold_guard: true,
             threads: 0,
         }
@@ -312,6 +318,16 @@ fn noise_points(ring_space: &InputSpace, output: &OutputSpace, to_cam: &Mat3, hu
     v.retain(|c| c.min() >= 0.0);
     v
 }
+
+/// The noise report's (and noise cap's) grid: 72 hues × these chroma fractions of the
+/// camera limit (and neutral) × −6…+2 stops, inside the LUT's input range.
+const NOISE_GRID_HUES: usize = 72;
+const NOISE_GRID_SATS: [f64; 5] = [0.05, 0.1, 0.2, 0.35, 0.5];
+/// Noise cap rounds; the penalty weight doubles every round after the fourth.
+const NOISE_CAP_ROUNDS: usize = 14;
+/// Noise cap penalty per unit of ratio above (cap − margin), first rounds.
+const NOISE_CAP_WEIGHT: f64 = 20.0;
+const NOISE_CAP_MARGIN: f64 = 0.01;
 
 /// The noise limit's weight per unit of excess ratio, at `hue_shape_noise` = 1.
 const NOISE_WEIGHT: f64 = 20.0;
@@ -903,11 +919,45 @@ pub fn match_opendrt(
         tinted(vars.apply(&c0, &u))
     };
 
+    // Noise cap (D55): the noise report's grid, the LUT's response on it, and the scan for
+    // colours whose brightness noise is above the cap.
+    let cap = settings.noise_cap.filter(|c| c.is_finite() && *c > 0.0);
+    let grid_pts: Vec<Vec3> = noise_points(&ring_space, &output, &to_cam, NOISE_GRID_HUES, &NOISE_GRID_SATS, &(-6..=2).collect::<Vec<_>>())
+        .into_iter()
+        .filter(|c| in_lut(c))
+        .collect();
+    let grid_ref: Vec<(f64, f64)> = grid_pts.iter().map(|c| noise_response(&lut_lab, c)).collect();
+    // (brightness, colour) ratio of the fit's noise to the LUT's at grid point i (NaN where
+    // the LUT's is ~0).
+    let grid_ratio = |d: &OpenDrt, i: usize| -> (f64, f64) {
+        let (l, ch) = noise_response(&|x| drt_lab(d, x), &grid_pts[i]);
+        let (rl, rc) = grid_ref[i];
+        (if rl > 1e-6 { l / rl } else { f64::NAN }, if rc > 1e-6 { ch / rc } else { f64::NAN })
+    };
+    // Grid points with brightness ratio above `limit`, and the largest ratio.
+    let cap_scan = |c: &Config, limit: f64| -> (Vec<usize>, f64) {
+        let d = OpenDrt::new(c);
+        let mut over = Vec::new();
+        let mut worst = 0.0f64;
+        for i in 0..grid_pts.len() {
+            let r = grid_ratio(&d, i).0;
+            if r.is_finite() {
+                worst = worst.max(r);
+                if r > limit {
+                    over.push(i);
+                }
+            }
+        }
+        (over, worst)
+    };
+
     // Fold guard (D51): when the fold scan finds a fold, every point below the margin,
     // with its hue and chroma neighbours, joins a penalty set and everything is refitted
     // with the penalty; repeat until the scan is clean.
+    // With a noise cap (D55) the same loop holds brightness noise under the cap: grid points
+    // above it (less a margin) join a second penalty set.
     let fold_fix = |cfg0: Config, freeze: &[String]| -> Config {
-        if !settings.fold_guard {
+        if !settings.fold_guard && cap.is_none() {
             return cfg0;
         }
         let (p, vars) = match (&dense, cfg0.hue_shape) {
@@ -916,23 +966,35 @@ pub fn match_opendrt(
         };
         let sqrt_w: Vec<f64> = p.samples.iter().map(|s| s.weight.sqrt()).collect();
         let mut set: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut nset: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut cfg = cfg0;
         let per_exposure = FOLD_HUES * FOLD_SATS;
-        // The result with the fewest folds (then the lowest error) so far.
-        let mut best: Option<(usize, f64, Config)> = None;
-        for round in 0..FOLD_ROUNDS {
-            // Only a real fold starts (or continues) the guard; the margin then keeps the
-            // refit from stopping right at the edge.
-            let folds = fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).len();
+        // Folds counted only with the fold guard on; noise excess only with a cap.
+        let count_folds = |c: &Config| if settings.fold_guard { fold_scan(c, &fold_grid_pts, 0.0, p.threads).len() } else { 0 };
+        let excess = |c: &Config| cap.map_or(0.0, |t| (cap_scan(c, t).1 - t).max(0.0));
+        // The result with the fewest folds (then the least noise above the cap, then the
+        // lowest error) so far.
+        let mut best: Option<(usize, f64, f64, Config)> = None;
+        let rounds = if cap.is_some() { NOISE_CAP_ROUNDS } else { FOLD_ROUNDS };
+        for round in 0..rounds {
+            // Only a real fold (or noise above the cap) starts or continues the guard; the
+            // margins then keep the refit from stopping right at the edge.
+            let folds = count_folds(&cfg);
+            let ex = excess(&cfg);
             let err = p.weighted(&cfg);
-            if best.as_ref().is_none_or(|b| (folds, err) < (b.0, b.1)) {
-                best = Some((folds, err, cfg));
+            if best.as_ref().is_none_or(|b| (folds, ex, err) < (b.0, b.1, b.2)) {
+                best = Some((folds, ex, err, cfg));
             }
-            if folds == 0 {
+            if folds == 0 && ex == 0.0 {
                 break;
             }
+
+            if let Some(t) = cap {
+                nset.extend(cap_scan(&cfg, t - NOISE_CAP_MARGIN).0);
+            }
             let weight = FOLD_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
-            let bad = fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN, p.threads);
+            let nweight = NOISE_CAP_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
+            let bad = if folds > 0 { fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN, p.threads) } else { Vec::new() };
             for i in bad {
                 let (e, rest) = (i / per_exposure, i % per_exposure);
                 let (h, s) = ((rest / FOLD_SATS) as i64, (rest % FOLD_SATS) as i64);
@@ -946,6 +1008,7 @@ pub fn match_opendrt(
                 }
             }
             let pts: Vec<[f32; 3]> = set.iter().map(|&i| fold_grid_pts[i]).collect();
+            let npts: Vec<usize> = nset.iter().copied().collect();
             let c0 = cfg;
             let resid = |u: &[f64]| -> Vec<f64> {
                 let c = tinted(vars.apply(&c0, u));
@@ -953,15 +1016,20 @@ pub fn match_opendrt(
                 noise_resid(&c, &mut r);
                 let d = OpenDrt::new(&c);
                 r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
+                if let Some(t) = cap {
+                    r.extend(npts.iter().map(|&i| {
+                        let b = grid_ratio(&d, i).0;
+                        if b.is_finite() { nweight * (b - (t - NOISE_CAP_MARGIN)).max(0.0) } else { 0.0 }
+                    }));
+                }
                 r
             };
             let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), p.threads, 1e-2);
             cfg = tinted(vars.apply(&c0, &u));
         }
-        let folds = fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).len();
-        let err = p.weighted(&cfg);
+        let (folds, ex, err) = (count_folds(&cfg), excess(&cfg), p.weighted(&cfg));
         match best {
-            Some(b) if (b.0, b.1) < (folds, err) => b.2,
+            Some(b) if (b.0, b.1, b.2) < (folds, ex, err) => b.3,
             _ => cfg,
         }
     };
@@ -1036,21 +1104,10 @@ pub fn match_opendrt(
             GrayPoint::new(p.stops, &prob.display_xyz(o), &prob.output)
         })
         .collect();
-    // Noise report: every fit, on a finer grid than the limit's.
+    // Noise report: every fit, on the cap's grid (finer than the limit's).
     let noise = {
-        let pts: Vec<Vec3> = noise_points(&ring_space, &output, &to_cam, 72, &[0.05, 0.1, 0.2, 0.35, 0.5], &(-6..=2).collect::<Vec<_>>())
-            .into_iter()
-            .filter(|c| in_lut(c))
-            .collect();
         let d = OpenDrt::new(&cfg);
-        let ratios: Vec<(f64, f64)> = pts
-            .iter()
-            .map(|c| {
-                let (ll, lc) = noise_response(&lut_lab, c);
-                let (l, ch) = noise_response(&|x| drt_lab(&d, x), c);
-                (if ll > 1e-6 { l / ll } else { f64::NAN }, if lc > 1e-6 { ch / lc } else { f64::NAN })
-            })
-            .collect();
+        let ratios: Vec<(f64, f64)> = (0..grid_pts.len()).map(|i| grid_ratio(&d, i)).collect();
         let q = |mut v: Vec<f64>| -> (f64, f64) {
             v.retain(|x| x.is_finite());
             v.sort_by(|a, b| a.total_cmp(b));
@@ -1063,6 +1120,14 @@ pub fn match_opendrt(
         let (cp, cm) = q(ratios.iter().map(|r| r.1).collect());
         (bp.is_finite() && cp.is_finite()).then_some(NoiseReport { brightness_p95: bp, brightness_max: bm, colour_p95: cp, colour_max: cm })
     };
+    if let (Some(t), Some(n)) = (cap, noise) {
+        if n.brightness_max > t * 1.01 {
+            notes.push(format!(
+                "brightness noise could not be held under {t:.2}× the LUT's everywhere: worst {:.2}× (95th percentile {:.2}×)",
+                n.brightness_max, n.brightness_p95
+            ));
+        }
+    }
     if let Some(n) = noise.filter(|n| n.brightness_p95 > 1.3) {
         notes.push(format!(
             "brightness noise up to {:.2}× the LUT's on low-chroma colours (95th percentile){}",
@@ -1446,5 +1511,39 @@ mod tests {
         assert!(m.safety.ok(), "{:?}", m.safety);
         let n = m.noise.expect("noise report");
         assert!(n.brightness_p95 < 1.3 && n.colour_p95 < 1.3, "{n:?}");
+    }
+
+    /// A noise cap lowers the worst colour's brightness noise, and either holds it under the
+    /// cap or says it couldn't (folds come first: here, on a LUT OpenDRT can't follow without
+    /// Hue Shaping, getting under 1.05× everywhere would fold colours).
+    #[test]
+    fn noise_cap_holds_the_worst_colour() {
+        let mut want = Config::from_presets(&Presets::default()).unwrap();
+        let mut hs = HueShape::default();
+        for band in &mut hs.c {
+            band[1] = [0.2, 0.06, 0.0];
+            band[4] = [0.0, -0.05, 0.1];
+        }
+        want.hue_shape = Some(hs);
+        let drt = OpenDrt::new(&want);
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let free = MatchSettings { max_iterations: 20, starts: 1, hue_shape: false, ..MatchSettings::default() };
+        let capped = MatchSettings { noise_cap: Some(1.05), ..free.clone() };
+        let a = match_opendrt(&lut, None, input, rec709(), &free).unwrap();
+        let b = match_opendrt(&lut, None, input, rec709(), &capped).unwrap();
+        let (na, nb) = (a.noise.unwrap(), b.noise.unwrap());
+        eprintln!("free {na:?} {:.3}\ncapped {nb:?} {:.3}", a.fitted.mean, b.fitted.mean);
+        assert!(na.brightness_max > 1.05, "the test needs a fit that is noisier somewhere: {na:?}");
+        assert!(nb.brightness_max < na.brightness_max - 0.05, "{nb:?}");
+        let held = nb.brightness_max <= 1.05 * 1.01;
+        assert!(held || b.notes.iter().any(|n| n.contains("could not be held")), "{:?}", b.notes);
+        assert!(b.safety.ok(), "{:?}", b.safety);
+        // A cap the fit can reach is held.
+        let c = match_opendrt(&lut, None, input, rec709(), &MatchSettings { noise_cap: Some(1.25), ..free.clone() }).unwrap();
+        assert!(c.noise.unwrap().brightness_max <= 1.25 * 1.01, "{:?}", c.noise);
     }
 }
