@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use lutmatrix_opendrt::tables::{CWP_LABELS, LOOK_PRESET_LABELS, TONESCALE_PRESET_LABELS};
 use lutmatrix_opendrt::{
-    Config, DisplayGamut as DrtGamut, Eotf, Kind, LookParams, OpenDrt, Presets, ToneTint, TONE_TINT_LO,
+    Config, HueShape, DisplayGamut as DrtGamut, Eotf, Kind, LookParams, OpenDrt, Presets, ToneTint, TONE_TINT_LO,
 };
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,9 @@ pub struct MatchSettings {
     /// Carry the LUT's gray-axis tint as a Tone Tint (D50). Creative white is then D65
     /// (the tint holds the LUT's white too) and `creative_whites` is not searched.
     pub tone_tint: bool,
+    /// Add Hue Shaping (D52): per-hue chroma, hue and brightness on OpenDRT's RGB ratios,
+    /// fitted after the look parameters, together with them, on a denser sample set.
+    pub hue_shape: bool,
     /// Refit away any fold the fit leaves (D51).
     pub fold_guard: bool,
     /// Worker threads (0 = all cores).
@@ -89,6 +92,7 @@ impl Default for MatchSettings {
             creative_whites: vec![2, 1, 3],
             auto_freeze_brilliance: true,
             tone_tint: true,
+            hue_shape: true,
             fold_guard: true,
             threads: 0,
         }
@@ -192,10 +196,11 @@ fn fold_scan(cfg: &Config, grid: &[[f32; 3]], margin: f64, threads: usize) -> Ve
 
 /// The fold guard pushes the determinant at least this far above 0.
 const FOLD_MARGIN: f64 = 2e-3;
-/// Penalty per unit of normalised determinant below the margin (ΔE units).
+/// Penalty per unit of normalised determinant below the margin (ΔE units), first rounds.
 const FOLD_WEIGHT: f64 = 400.0;
-/// Fold guard rounds (scan, add folds to the penalty set, refit).
-const FOLD_ROUNDS: usize = 4;
+/// Fold guard rounds (scan, add folds to the penalty set, refit); the weight is doubled
+/// every round after the fourth.
+const FOLD_ROUNDS: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Safety {
@@ -370,6 +375,26 @@ fn training_colours(ring_space: &InputSpace, output: &OutputSpace) -> Vec<(Vec3,
     out
 }
 
+/// The denser set Hue Shaping is fitted on (D52): the gray ramp; 36 hues × 0.2…0.95 of the
+/// camera ∩ display limit at −4…+3 stops; 24 hues × 0.6…0.95 of the camera limit at −2…+2
+/// stops. The grays weigh 14 each (4 in the training set), so they keep the same share of
+/// the total (about 18 %) among 3.6× as many colours.
+fn dense_colours(ring_space: &InputSpace, output: &OutputSpace) -> Vec<(Vec3, f64, bool)> {
+    let wn = whites::D65.to_xyz();
+    let mut out: Vec<(Vec3, f64, bool)> = (0..=26).map(|k| (wn * (0.18 * 2f64.powf(-7.0 + 0.5 * k as f64)), 14.0, true)).collect();
+    let ring = |hues: usize, sats: &[f64], limit: RingLimit, stops: f64| {
+        let st = Settings { hues, saturations: sats.to_vec(), ring_limit: limit, ..Settings::default() };
+        hue_ring(&st, ring_space, output, 0.18 * 2f64.powf(stops)).into_iter().map(|(_, x)| (x, 1.0, false))
+    };
+    for s in -4..=3 {
+        out.extend(ring(36, &[0.2, 0.4, 0.6, 0.8, 0.95], RingLimit::CameraAndDisplay, s as f64));
+    }
+    for s in -2..=2 {
+        out.extend(ring(24, &[0.6, 0.8, 0.95], RingLimit::Camera, s as f64));
+    }
+    out
+}
+
 /// Modules a preset may have off, with the parameters that make them a no-op at 0.
 pub(crate) const NEUTRAL: [(&str, &[&str]); 9] = [
     ("tn_hcon_enable", &["tn_hcon"]),
@@ -439,6 +464,8 @@ type PresetId = (usize, usize, usize);
 pub(crate) struct Vars {
     pub(crate) look_idx: Vec<usize>,
     pub(crate) grey: bool,
+    /// The Hue Shaping coefficients too (when the config has one).
+    pub(crate) hue_shape: bool,
 }
 
 /// The softest Purity Compress Low (`ptl_c/m/y`) of the stock looks. Below it the softplus
@@ -461,7 +488,12 @@ impl Vars {
             .filter(|(_, p)| p.kind == Kind::Float && !frozen(p.name))
             .map(|(i, _)| i)
             .collect();
-        Vars { look_idx, grey: !freeze.iter().any(|f| f == "grey") }
+        Vars { look_idx, grey: !freeze.iter().any(|f| f == "grey"), hue_shape: false }
+    }
+
+    pub(crate) fn with_hue_shape(mut self) -> Vars {
+        self.hue_shape = true;
+        self
     }
 
     pub(crate) fn to_unit(&self, cfg: &Config) -> Vec<f64> {
@@ -475,6 +507,11 @@ impl Vars {
         if self.grey {
             u.push(((cfg.grey_nits as f64 - GREY_MIN) / (GREY_MAX - GREY_MIN)).clamp(0.0, 1.0));
         }
+        if let (true, Some(hs)) = (self.hue_shape, cfg.hue_shape.as_ref()) {
+            for (v, (lo, hi)) in hs.to_vec().iter().zip(HueShape::bounds()) {
+                u.push((((v - lo) / (hi - lo)) as f64).clamp(0.0, 1.0));
+            }
+        }
         u
     }
 
@@ -486,8 +523,14 @@ impl Vars {
             a[i] = (fit_min(i) as f64 + u[k] * (info[i].max - fit_min(i)) as f64) as f32;
         }
         cfg.look = LookParams::from_array(&a);
+        let mut k = self.look_idx.len();
         if self.grey {
-            cfg.grey_nits = (GREY_MIN + u[self.look_idx.len()] * (GREY_MAX - GREY_MIN)) as f32;
+            cfg.grey_nits = (GREY_MIN + u[k] * (GREY_MAX - GREY_MIN)) as f32;
+            k += 1;
+        }
+        if let (true, Some(hs)) = (self.hue_shape, cfg.hue_shape.as_mut()) {
+            let v: Vec<f32> = HueShape::bounds().iter().zip(&u[k..]).map(|((lo, hi), t)| lo + (*t as f32) * (hi - lo)).collect();
+            *hs = HueShape::from_vec(&v);
         }
         cfg
     }
@@ -624,19 +667,22 @@ pub fn match_opendrt(
         cfg
     };
     let samples_total = colours.len();
-    let samples: Vec<Sample> = colours
-        .into_iter()
-        .filter_map(|(x, w, gray)| {
-            let cam = to_cam * x;
-            let lut_in = input.encode(&cam);
-            (cam.min() >= -1e-9 && lut.in_domain_rgb(&lut_in)).then(|| Sample {
-                di: to_di(&x),
-                target: target(&lut_in),
-                weight: w,
-                gray,
+    let make_samples = |colours: Vec<(Vec3, f64, bool)>| -> Vec<Sample> {
+        colours
+            .into_iter()
+            .filter_map(|(x, w, gray)| {
+                let cam = to_cam * x;
+                let lut_in = input.encode(&cam);
+                (cam.min() >= -1e-9 && lut.in_domain_rgb(&lut_in)).then(|| Sample {
+                    di: to_di(&x),
+                    target: target(&lut_in),
+                    weight: w,
+                    gray,
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
+    let samples = make_samples(colours);
     if samples.len() < 40 {
         return Err(MatchError::TooFewSamples(samples.len()));
     }
@@ -733,6 +779,30 @@ pub fn match_opendrt(
         (b.1, b.2)
     };
 
+    // Hue Shaping (D52): from the plain fit, every look value and the shaping together, on
+    // the denser set. Starts at no shaping, so it can only improve on the plain fit there.
+    let dense = settings
+        .hue_shape
+        .then(|| Problem { samples: make_samples(dense_colours(&ring_space, &output)), output, scorer, threads: nthreads });
+    let shape_fit = |cfg0: Config, freeze: &[String]| -> Config {
+        let Some(dp) = dense.as_ref() else { return cfg0 };
+        let mut c0 = cfg0;
+        c0.hue_shape = Some(HueShape::default());
+        let vars = Vars::new(freeze).with_hue_shape();
+        let u0 = vars.to_unit(&c0);
+        let sqrt_w: Vec<f64> = dp.samples.iter().map(|s| s.weight.sqrt()).collect();
+        let reg = settings.regularization;
+        let resid = |u: &[f64]| -> Vec<f64> {
+            let mut r: Vec<f64> = dp.errors(&tinted(vars.apply(&c0, u))).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+            if reg > 0.0 {
+                r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
+            }
+            r
+        };
+        let u = bounded_lm(u0.clone(), &resid, settings.max_iterations, dp.threads);
+        tinted(vars.apply(&c0, &u))
+    };
+
     // Fold guard (D51): when the fold scan finds a fold, every point below the margin,
     // with its hue and chroma neighbours, joins a penalty set and everything is refitted
     // with the penalty; repeat until the scan is clean.
@@ -740,18 +810,28 @@ pub fn match_opendrt(
         if !settings.fold_guard {
             return cfg0;
         }
-        let p = &prob;
-        let vars = Vars::new(freeze);
+        let (p, vars) = match (&dense, cfg0.hue_shape) {
+            (Some(dp), Some(_)) => (dp, Vars::new(freeze).with_hue_shape()),
+            _ => (&prob, Vars::new(freeze)),
+        };
         let sqrt_w: Vec<f64> = p.samples.iter().map(|s| s.weight.sqrt()).collect();
         let mut set: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut cfg = cfg0;
         let per_exposure = FOLD_HUES * FOLD_SATS;
-        for _ in 0..FOLD_ROUNDS {
+        // The result with the fewest folds (then the lowest error) so far.
+        let mut best: Option<(usize, f64, Config)> = None;
+        for round in 0..FOLD_ROUNDS {
             // Only a real fold starts (or continues) the guard; the margin then keeps the
             // refit from stopping right at the edge.
-            if fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).is_empty() {
+            let folds = fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).len();
+            let err = p.weighted(&cfg);
+            if best.as_ref().is_none_or(|b| (folds, err) < (b.0, b.1)) {
+                best = Some((folds, err, cfg));
+            }
+            if folds == 0 {
                 break;
             }
+            let weight = FOLD_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
             let bad = fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN, p.threads);
             for i in bad {
                 let (e, rest) = (i / per_exposure, i % per_exposure);
@@ -771,18 +851,43 @@ pub fn match_opendrt(
                 let c = tinted(vars.apply(&c0, u));
                 let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
                 let d = OpenDrt::new(&c);
-                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| FOLD_WEIGHT * (FOLD_MARGIN - v).max(0.0))));
+                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
                 r
             };
             let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), p.threads, 1e-2);
             cfg = tinted(vars.apply(&c0, &u));
         }
-        cfg
+        let folds = fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).len();
+        let err = p.weighted(&cfg);
+        match best {
+            Some(b) if (b.0, b.1) < (folds, err) => b.2,
+            _ => cfg,
+        }
+    };
+
+    // Shaping and fold guard after the plain fit. Should the shaped fit keep a fold the guard
+    // couldn't remove, the guarded plain fit is used when it has fewer.
+    let finish = |plain: Config, freeze: &[String], notes: &mut Vec<String>| -> Config {
+        let cfg = fold_fix(shape_fit(plain, freeze), freeze);
+        if cfg.hue_shape.is_none() || !settings.fold_guard {
+            return cfg;
+        }
+        let n = fold_scan(&cfg, &fold_grid_pts, 0.0, nthreads).len();
+        if n == 0 {
+            return cfg;
+        }
+        let alt = fold_fix(plain, freeze);
+        if fold_scan(&alt, &fold_grid_pts, 0.0, nthreads).len() < n {
+            notes.push(format!("Hue Shaping left {n} fold(s) the fold guard couldn't remove; fitted without it"));
+            alt
+        } else {
+            cfg
+        }
     };
 
     let mut frozen = settings.freeze.clone();
     let (mut cfg, mut start) = fit(&frozen);
-    cfg = fold_fix(cfg, &frozen);
+    cfg = finish(cfg, &frozen, &mut notes);
     let mut safety = safety_checks(&cfg, &ring_space, &output);
     if !safety.reversals.is_empty() && settings.auto_freeze_brilliance && !frozen.iter().any(|f| f == "brl") {
         notes.push(format!(
@@ -791,7 +896,7 @@ pub fn match_opendrt(
         ));
         frozen.push("brl".into());
         (cfg, start) = fit(&frozen);
-        cfg = fold_fix(cfg, &frozen);
+        cfg = finish(cfg, &frozen, &mut notes);
         safety = safety_checks(&cfg, &ring_space, &output);
     }
     if !safety.reversals.is_empty() {
@@ -974,7 +1079,11 @@ pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &Outp
         }
     }
     let stock_roughness = (0..LOOK_PRESET_LABELS.len())
-        .map(|l| roughness(&preset_config(cfg, l, 0, 2, cfg.grey_nits), ring_space, 33))
+        .map(|l| {
+            let mut c = preset_config(cfg, l, 0, 2, cfg.grey_nits);
+            c.hue_shape = None;
+            roughness(&c, ring_space, 33)
+        })
         .fold(0.0, f64::max);
     let grid = fold_scan_grid(ring_space, output);
     let folds = |c: &Config| fold_scan(c, &grid, 0.0, threads(0)).len();
@@ -982,6 +1091,7 @@ pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &Outp
         .map(|l| {
             let mut c = preset_config(cfg, l, 0, 2, cfg.grey_nits);
             c.tone_tint = None;
+            c.hue_shape = None;
             folds(&c)
         })
         .min()
@@ -1167,5 +1277,33 @@ mod tests {
         assert!(off.safety.folds > m.safety.folds);
         assert!(m.safety.folds <= m.safety.stock_folds, "{:?}", m.safety);
         assert!(m.fitted.mean < off.fitted.mean + 0.5, "the guard costs little: {:?} vs {:?}", m.fitted, off.fitted);
+    }
+
+    /// A "LUT" that is a preset with a per-hue saturation and hue twist OpenDRT's own
+    /// controls can't make: with Hue Shaping the fit follows it far better, without folds.
+    #[test]
+    fn hue_shaping_follows_a_hue_twist() {
+        let mut want = Config::from_presets(&Presets::default()).unwrap();
+        let mut hs = HueShape::default();
+        for band in &mut hs.c {
+            band[1] = [0.15, 0.05, 0.0]; // more chroma in reds, less in cyans; rotation
+            band[4] = [0.0, -0.04, 0.03];
+        }
+        want.hue_shape = Some(hs);
+        let drt = OpenDrt::new(&want);
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let on = MatchSettings { max_iterations: 30, starts: 1, ..MatchSettings::default() };
+        let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { hue_shape: false, ..on.clone() }).unwrap();
+        let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
+        eprintln!("off {:?}\non {:?}", off.fitted, m.fitted);
+        assert!(off.config.hue_shape.is_none());
+        let got = m.config.hue_shape.expect("shaped");
+        assert!(got.in_bounds());
+        assert!(m.fitted.mean < 0.5 * off.fitted.mean, "on {:?} off {:?}", m.fitted, off.fitted);
+        assert!(m.safety.ok(), "{:?}", m.safety);
     }
 }

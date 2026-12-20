@@ -267,14 +267,14 @@ pub fn run(
 pub fn csv(results: &[PairResult]) -> String {
     let mut s = String::from(
         "name,negative,print,gray_nits,check,stock_mean,best_preset_mean,fitted_mean,fitted_p95,fitted_gray,\
-         grey_nits,start,safety_ok,tone_tint,error\n",
+         grey_nits,start,safety_ok,tone_tint,hue_shape,error\n",
     );
     let q = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
     for r in results {
         let m = r.result.as_ref();
         let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.3}"));
         s.push_str(&format!(
-            "{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             q(&r.name),
             q(&r.negative),
             q(&r.print),
@@ -289,6 +289,7 @@ pub fn csv(results: &[PairResult]) -> String {
             q(m.map_or("", |m| m.start.description.as_str())),
             m.map_or(String::new(), |m| m.safety.ok().to_string()),
             m.map_or(String::new(), |m| if m.config.tone_tint.is_some() { "on" } else { "off" }.to_string()),
+            m.map_or(String::new(), |m| if m.config.hue_shape.is_some() { "on" } else { "off" }.to_string()),
             q(r.error.as_deref().unwrap_or("")),
         ));
     }

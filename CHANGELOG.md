@@ -6,6 +6,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-20
+
+### Added
+- **Hue Shaping** for OpenDRT LUT Match presets (DECISIONS D52), on by default: follows the
+  LUT's saturation and hue per hue where OpenDRT's own controls can't. Chroma, hue and
+  brightness are adjusted by smooth curves around the hue circle (order-3 Fourier series),
+  faded out towards neutral (grays untouched), with one set for shadows and one for
+  highlights, on OpenDRT's RGB ratios so the tonescale, purity limits and path to white
+  still act on the result. Its limits guarantee it never folds colours, never reverses hue
+  or chroma order and never makes a colour darker as exposure rises. On a print LUT
+  (LogC3 → P3-D65 2.6): mean ΔE2000 1.54 vs 2.15 without, worst 8.6 vs 14.0, gray 0.31
+  vs 0.36, no folds, smoother than the stock looks.
+- The built OpenDRT DCTL gets a **Hue Shaping** menu (USE LOOK PRESET, Off, every preset's
+  shaping) and a **Hue Shaping Amount** slider, bit-identical to the app's OpenDRT. Presets
+  store their shaping; the batch CSV has a `hue_shape` column. CLI: `--no-hue-shape`.
+
+### Changed
+- The fold guard runs up to ten rounds (was four), doubling its penalty after the fourth,
+  and keeps the result with the fewest folds; a shaped fit that still folds falls back to
+  the plain fit when that has fewer (D52).
+
 ## [0.13.1] - 2026-12-20
 
 ### Fixed

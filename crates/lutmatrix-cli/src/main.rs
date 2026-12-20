@@ -151,6 +151,9 @@ struct BatchArgs {
     /// See `opendrt fit --no-tone-tint`.
     #[arg(long)]
     no_tone_tint: bool,
+    /// See `opendrt fit --no-hue-shape`.
+    #[arg(long)]
+    no_hue_shape: bool,
     /// Keep brilliance at the start preset.
     #[arg(long)]
     freeze_brilliance: bool,
@@ -216,6 +219,10 @@ enum OdrtCmd {
         /// only take a creative white, and the creative whites D65/D75/D60 are searched).
         #[arg(long)]
         no_tone_tint: bool,
+        /// Don't add Hue Shaping (per-hue chroma, hue and brightness, with its own menu in
+        /// the DCTL); the look parameters alone then follow the LUT's colours.
+        #[arg(long)]
+        no_hue_shape: bool,
         /// Don't refit away folds (places where neighbouring colours swap order) that the
         /// fit leaves.
         #[arg(long)]
@@ -478,6 +485,7 @@ fn print_match(m: &OpenDrtMatch) {
     if !m.frozen.is_empty() {
         println!("  {:<15} {}", "Frozen", m.frozen.join(", "));
     }
+    println!("  {:<15} {}", "Hue Shaping", if m.config.hue_shape.is_some() { "on (its own menu in the DCTL)" } else { "off" });
     if !m.gray_axis.is_empty() {
         let tint = if m.config.tone_tint.is_some() { "Tone Tint on" } else { "Tone Tint off" };
         println!("  {:<15} cast from D65 by exposure, Δu′v′: the LUT, then the fitted OpenDRT ({tint})", "Gray axis");
@@ -600,6 +608,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         freeze: if a.freeze_brilliance { vec!["brl".into()] } else { Vec::new() },
         auto_freeze_brilliance: !a.freeze_brilliance,
         tone_tint: !a.no_tone_tint,
+        hue_shape: !a.no_hue_shape,
         ..MatchSettings::default()
     };
     let store = if a.save {
@@ -691,6 +700,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             starts,
             no_auto_freeze,
             no_tone_tint,
+            no_hue_shape,
             no_fold_guard,
             out,
             json,
@@ -711,6 +721,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 starts,
                 auto_freeze_brilliance: !no_auto_freeze,
                 tone_tint: !no_tone_tint,
+                hue_shape: !no_hue_shape,
                 fold_guard: !no_fold_guard,
                 ..MatchSettings::default()
             };

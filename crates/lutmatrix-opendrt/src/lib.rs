@@ -14,10 +14,13 @@
 //! - [`ToneTint`]: an addition that is not in stock OpenDRT (a level-dependent white
 //!   balance after Creative White; `None` in every stock configuration), mirrored
 //!   operation for operation by the DCTLs the writer produces (DECISIONS.md D50).
+//! - [`HueShape`]: another addition (per-hue chroma, hue and brightness on the RGB ratios;
+//!   `None` in every stock configuration), mirrored the same way (DECISIONS.md D52).
 //!
 //! Not ported: the tonescale overlay (`crv_enable`), which only draws a curve on screen.
 
 mod params;
+pub mod shape;
 pub mod tables;
 mod transform;
 pub mod writer;
@@ -26,6 +29,7 @@ pub use params::{
     Config, ADDED_DISPLAY_ENCODINGS, DisplayGamut, Eotf, InputGamut, InputOetf, Kind, LookParams, ParamInfo, Presets, ToneParams,
     ToneTint, TONE_TINT_LO, TONE_TINT_POINTS,
 };
+pub use shape::HueShape;
 pub use transform::OpenDrt;
 
 /// A 3×3 matrix, row-major, as the DCTL's `float3x3`.

@@ -881,3 +881,54 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - Tests: the floor is the softest stock value and the fit can't go below it; the measure
   is positive through the stock look and finds the folds of a look with that uneven
   brilliance; that look as the LUT: 1872 folds without the guard, 0 with it.
+
+## D52 — Hue Shaping (user request 2026-12-20)
+- **Why:** on a print LUT (LogC3 → P3-D65 gamma 2.6) the best OpenDRT fit left a pattern
+  OpenDRT's controls can't make: magenta/red 4–6 C* too saturated, orange/yellow 3–4 too
+  little, reds rotated −6°, growing with exposure and saturation. More iterations or
+  starts changed nothing (capacity, not search). Tried, on a dense held-out set (ΔE2000):
+  plain fit 2.34; log saturation in P3 or AWG3 axes (FilmLog-like) no gain (the fit
+  settles at s ≈ 0.9–1.0); hue shaping with six Gaussian hue windows 1.79; with order-3
+  Fourier series 1.69 (both 0 folds, smoother than stock). Fourier kept.
+- **What:** on OpenDRT's RGB ratios, right after the tonescale norm `tsn` is taken
+  (before hue, purity and brilliance are measured, so all of them act on the result and
+  the path to white and purity limits still bring colours into the display), in the
+  opponent plane u = r − b, v = g − (r + b)/2 (chroma c, hue θ): chroma × 2^(a0 + w·(S − a0)),
+  hue + w·H, `tsn` × 2^(w²·L); the mean of the ratios is kept. S, H, L: Fourier series of
+  order 3 in θ (a0, a_k, b_k). w = c²/(c² + 0.15²) fades the hue-dependent parts out
+  towards neutral (grays untouched, smooth through neutral); w² for brightness, as with w
+  near-neutral shadows folded with the tonescale. Two coefficient sets (shadows,
+  highlights) blended by t = q/(1 + q), q = (tsn/0.18)^(2/(3 ln 2)) — ½ + ½·tanh(log2(tsn/
+  0.18)/3) without tanh. cos kθ, sin kθ from u/c, v/c by the multiple-angle formulas (no
+  atan2). Amount (0…1) scales every coefficient.
+- **No artifacts by construction:** bounds on the coefficients (`coefficient_bounds`, with
+  the derivation in its doc comment): the polar Jacobian's determinant at fixed exposure is
+  at least 0.12× the chroma gain, so the opponent plane never folds and hue order and chroma
+  order are kept; brightness rises with exposure (|L| ≤ 1.95 per band, t moves at most 1/6
+  per stop). Bounds hold for any blend of the two sets and any amount ≤ 1. Tests check
+  every property at 120 corners of the coefficient box. The writer refuses a shaping
+  outside its bounds. The fold scan and guard (D51) still run on the whole OpenDRT.
+- **Fold guard, made sturdier with 0.14:** a shaped fit of a folding test LUT kept 3 folds
+  after the four rounds on CI's machines (0 locally: floating-point differences send the
+  optimiser down another path). The guard now runs up to ten rounds, doubling the penalty
+  weight every round after the fourth, and returns the result with the fewest folds (then
+  the lowest error) of all rounds. If the shaped fit still folds, the guarded plain fit is
+  used when it has fewer, with a note.
+- **Fit:** after the plain fit, every look value and the 42 coefficients together, from no
+  shaping, on a denser set: 36 hues × 0.2…0.95 of the camera ∩ display limit at −4…+3 stops
+  and 24 hues × 0.6…0.95 of the camera limit at −2…+2 stops, grays weighted 14 (their
+  share of the total as in the training set, about 18 %; at 4 the grays got worse,
+  0.53 vs 0.36). Regularisation pulls towards the plain fit. Then the fold guard.
+  Setting `hue_shape` (default on), CLI `--no-hue-shape`.
+- **Checked on the print LUT:** training set mean 1.54 vs 2.15, p95 3.57 vs 4.76, max 8.6
+  vs 14.0, gray 0.31 vs 0.36; 0 folds on the 117,000-point scan; sharpest transition 0.139
+  (stock 0.148). Renders (hue × chroma at 0, ±3 stops; exposure ramps −8…+8 stops): second
+  differences no larger than without shaping, and smaller than the LUT's own (its lattice
+  creases). The one kink left is a channel reaching the display maximum in saturated
+  red/orange at +4.6…+6 stops (0.26 ΔE second difference); the stock Standard and Colorful
+  looks reach it from +1 stop and at more points.
+- **DCTL:** a Hue Shaping menu (USE LOOK PRESET, Off, each preset with a shaping) and a Hue
+  Shaping Amount slider (0…1) after Tone Tint; LUT Match presets set `hs`; `hs_coef`
+  tables, `hue_shape` and `hue_shape_lum` mirror `HueShape::apply` operation for operation.
+  Parity: 1950 cases (all looks incl. four LUT presets, three tonescales, five display
+  encodings, both menus and amounts), identical to the port.

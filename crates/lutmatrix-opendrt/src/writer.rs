@@ -6,9 +6,12 @@
 //! so every look shares the slider's exposure (user decision, DECISIONS.md D24).
 //! A preset can carry a Tone Tint (DECISIONS.md D50): the written DCTL gets a Tone Tint
 //! menu (USE LOOK PRESET, Off, then every preset's tint) and a Tone Tint Amount slider,
-//! applied right after Creative White. The stock presets are untouched.
+//! applied right after Creative White. A preset can also carry Hue Shaping (D52): a Hue
+//! Shaping menu (USE LOOK PRESET, Off, then every preset's shaping) and a Hue Shaping
+//! Amount slider, applied to the RGB ratios. The stock presets are untouched.
 
 use crate::params::{Config, Kind, LookParams, Presets, ToneTint, ADDED_DISPLAY_ENCODINGS, TONE_TINT_LO, TONE_TINT_POINTS};
+use crate::shape::{HueShape, HUE_SHAPE_BLEND_P, HUE_SHAPE_C0, HUE_SHAPE_MID, HUE_SHAPE_NC};
 use crate::transform::{MATRIX_BRADFORD, MATRIX_BRADFORD_INV};
 use crate::M3;
 use crate::DCTL_SOURCE;
@@ -25,6 +28,8 @@ pub struct LutMatchPreset {
     pub source: String,
     /// The preset's Tone Tint (None: neutral grays, as the stock looks).
     pub tone_tint: Option<ToneTint>,
+    /// The preset's Hue Shaping (None: none, as the stock looks).
+    pub hue_shape: Option<HueShape>,
 }
 
 impl LutMatchPreset {
@@ -36,12 +41,13 @@ impl LutMatchPreset {
     /// The OpenDRT configuration Resolve runs for this preset with the other menus set
     /// as in `p` (its `look` is ignored) and the Display Grey Luminance slider at
     /// `grey_slider`.
-    /// Tone Tint menu at USE LOOK PRESET, Amount 1.
+    /// Tone Tint and Hue Shaping menus at USE LOOK PRESET, Amounts 1.
     pub fn config(&self, p: &Presets, grey_slider: f32) -> Option<Config> {
         let mut cfg = Config::from_look(self.look, p)?;
         cfg.grey_nits = grey_slider;
         cfg.grey_scale = if p.tonescale == 0 { self.lg_scale() } else { 1.0 };
         cfg.tone_tint = self.tone_tint;
+        cfg.hue_shape = self.hue_shape;
         Some(cfg)
     }
 }
@@ -114,22 +120,31 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
         tt_ids.push_str(&format!(", _tt{}", k + 2));
         tt_names.push_str(&format!(", {}", clean[i]));
     }
+    // Hue Shaping: menu and amount after Tone Tint.
+    let shaped: Vec<usize> = presets.iter().enumerate().filter(|(_, p)| p.hue_shape.is_some()).map(|(i, _)| i).collect();
+    let mut hs_ids = String::from("_hs0, _hs1");
+    let mut hs_names = String::from("USE LOOK PRESET, Off");
+    for (k, &i) in shaped.iter().enumerate() {
+        hs_ids.push_str(&format!(", _hs{}", k + 2));
+        hs_names.push_str(&format!(", {}", clean[i]));
+    }
     let cwp_lm_ui = "\nDEFINE_UI_PARAMS(_cwp_lm, Creative White Limit, DCTLUI_SLIDER_FLOAT, 0.25, 0.0, 1.0, 0.0)\n";
     src = replace_once(
         &src,
         cwp_lm_ui,
         &format!(
-            "{cwp_lm_ui}DEFINE_UI_PARAMS(_tt, Tone Tint, DCTLUI_COMBO_BOX, 0, {{{tt_ids}}}, {{{tt_names}}})\nDEFINE_UI_PARAMS(_tt_amt, Tone Tint Amount, DCTLUI_SLIDER_FLOAT, 1.0, 0.0, 1.0, 0.01)\n"
+            "{cwp_lm_ui}DEFINE_UI_PARAMS(_tt, Tone Tint, DCTLUI_COMBO_BOX, 0, {{{tt_ids}}}, {{{tt_names}}})\nDEFINE_UI_PARAMS(_tt_amt, Tone Tint Amount, DCTLUI_SLIDER_FLOAT, 1.0, 0.0, 1.0, 0.01)\nDEFINE_UI_PARAMS(_hs, Hue Shaping, DCTLUI_COMBO_BOX, 0, {{{hs_ids}}}, {{{hs_names}}})\nDEFINE_UI_PARAMS(_hs_amt, Hue Shaping Amount, DCTLUI_SLIDER_FLOAT, 1.0, 0.0, 1.0, 0.01)\n"
         ),
         "creative white limit control",
     )?;
     src = replace_once(
         &src,
         "  else if (_cwp==6) cwp = 5; // D50\n",
-        "  else if (_cwp==6) cwp = 5; // D50\n\n  /*----------- TONE TINT (added by LUT Matrix) -----------------*/\n  // USE LOOK PRESET keeps the look preset's tint (none for the stock looks).\n  if (_tt==1) tt = -1;\n  else if (_tt>=2) tt = _tt - 2;\n",
+        "  else if (_cwp==6) cwp = 5; // D50\n\n  /*----------- TONE TINT (added by LUT Matrix) -----------------*/\n  // USE LOOK PRESET keeps the look preset's tint (none for the stock looks).\n  if (_tt==1) tt = -1;\n  else if (_tt>=2) tt = _tt - 2;\n\n  /*----------- HUE SHAPING (added by LUT Matrix) ---------------*/\n  // USE LOOK PRESET keeps the look preset's shaping (none for the stock looks).\n  if (_hs==1) hs = -1;\n  else if (_hs>=2) hs = _hs - 2;\n",
         "creative white presets",
     )?;
     src = add_tone_tint_functions(src, &presets.iter().filter_map(|p| p.tone_tint).collect::<Vec<_>>())?;
+    src = add_hue_shape_functions(src, &presets.iter().filter_map(|p| p.hue_shape).collect::<Vec<_>>())?;
 
     // Modification notice (GPLv3 §5a).
     let note = sanitize_comment(note);
@@ -137,7 +152,7 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
         &src,
         "  License: GPLv3\n  -------------------------------------------------*/",
         &format!(
-            "  License: GPLv3\n  -------------------------------------------------\n\n  MODIFIED by LUT Matrix {} (https://github.com/tomklane/lut_to_matrix): added\n  'LUT Match' look presets fitted to specific LUTs, a per-preset Display Grey\n  Luminance scale (lg_scale), applied only with Tonescale Preset = USE LOOK PRESET,\n  a Tone Tint (a level-dependent white balance after Creative White, with its own\n  menu and amount) and a 'DCI - 2.6 Power / P3-D65' Display Encoding Preset.\n  Original presets unchanged. Distributed under GPLv3.{}\n  -------------------------------------------------*/",
+            "  License: GPLv3\n  -------------------------------------------------\n\n  MODIFIED by LUT Matrix {} (https://github.com/tomklane/lut_to_matrix): added\n  'LUT Match' look presets fitted to specific LUTs, a per-preset Display Grey\n  Luminance scale (lg_scale), applied only with Tonescale Preset = USE LOOK PRESET,\n  a Tone Tint (a level-dependent white balance after Creative White, with its own\n  menu and amount), Hue Shaping (per-hue chroma, hue and brightness on the RGB\n  ratios, with its own menu and amount) and a 'DCI - 2.6 Power / P3-D65' Display\n  Encoding Preset.\n  Original presets unchanged. Distributed under GPLv3.{}\n  -------------------------------------------------*/",
             env!("CARGO_PKG_VERSION"),
             if note.is_empty() { String::new() } else { format!("\n  {note}") }
         ),
@@ -150,7 +165,7 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
     let at = src[start..].find(decl_end).ok_or(WriteError::Source("parameter declarations"))? + start + decl_end.len();
     src.insert_str(
         at,
-        "\n  float lg_scale = 1.0f; // per-preset Display Grey Luminance scale (LUT Match presets)\n  int tt = -1; // Tone Tint table (-1: none)",
+        "\n  float lg_scale = 1.0f; // per-preset Display Grey Luminance scale (LUT Match presets)\n  int tt = -1; // Tone Tint table (-1: none)\n  int hs = -1; // Hue Shaping table (-1: none)",
     );
 
     // Preset branches after the last stock look.
@@ -176,10 +191,13 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
                 })
             })
             .collect::<Result<_, _>>()?;
-        let tt = match tinted.iter().position(|&k| k == i) {
+        let mut tt = match tinted.iter().position(|&k| k == i) {
             Some(k) => format!("\n    tt = {k};"),
             None => String::new(),
         };
+        if let Some(k) = shaped.iter().position(|&k| k == i) {
+            tt.push_str(&format!("\n    hs = {k};"));
+        }
         branches.push_str(&format!(
             "  else if (look_preset=={}) {{ // {name}: fitted to {}; grey {:.2} nits at slider 10\n    {};\n    lg_scale = {};{tt}\n  }}\n",
             n0 + i,
@@ -294,6 +312,75 @@ fn add_tone_tint_functions(src: String, tints: &[ToneTint]) -> Result<String, Wr
     )
 }
 
+/// The Hue Shaping functions (mirroring [`HueShape::apply`] operation for operation), the
+/// coefficient tables, and the call right after the RGB ratios are taken.
+fn add_hue_shape_functions(src: String, shapes: &[HueShape]) -> Result<String, WriteError> {
+    let mut f = String::new();
+    f.push_str("/* Hue Shaping (added by LUT Matrix): per-hue chroma, hue and brightness on the RGB ratios, faded out\n");
+    f.push_str("   towards neutral. Each table holds (S, H, L) Fourier coefficients a0, a1, b1, a2, b2, a3, b3 for\n");
+    f.push_str("   shadows (band 0) and highlights (band 1), blended by the scene level. */\n");
+    f.push_str("__DEVICE__ float3 hs_coef(int hs, int band, int i) {\n");
+    for (k, s) in shapes.iter().enumerate() {
+        if !s.in_bounds() {
+            return Err(WriteError::NotFinite("hue shaping (or out of its bounds)", format!("shaping {k}")));
+        }
+        f.push_str(&format!("  if (hs=={k}) {{\n"));
+        for (band, coefs) in s.c.iter().enumerate() {
+            f.push_str(&format!("    if (band=={band}) {{\n"));
+            for (i, c) in coefs.iter().enumerate() {
+                let v = format!("make_float3({}, {}, {})", lit(c[0]), lit(c[1]), lit(c[2]));
+                if i + 1 < HUE_SHAPE_NC {
+                    f.push_str(&format!("      if (i=={i}) return {v};\n"));
+                } else {
+                    f.push_str(&format!("      return {v};\n"));
+                }
+            }
+            f.push_str("    }\n");
+        }
+        f.push_str("  }\n");
+    }
+    f.push_str("  return make_float3(0.0f, 0.0f, 0.0f);\n}\n\n");
+    // Shared head: chroma, harmonics, band blend and the blended functions.
+    let head = format!(
+        "  float u = rgb.x - rgb.z;\n  float v = rgb.y - (rgb.x + rgb.z)/2.0f;\n  float c2 = u*u + v*v;\n  if (c2 <= 1e-20f) return {{RET}};\n\
+         \x20 float c = _sqrtf(c2);\n  float c1 = u/c;\n  float s1 = v/c;\n\
+         \x20 float c2h = c1*c1 - s1*s1;\n  float s2h = 2.0f*s1*c1;\n\
+         \x20 float c3h = c2h*c1 - s2h*s1;\n  float s3h = s2h*c1 + c2h*s1;\n\
+         \x20 float q = _powf(_fmaxf(tsn, 1e-10f)/{}, {});\n  float t = 1.0f - 1.0f/(1.0f + q);\n\
+         \x20 float3 k0 = (hs_coef(hs, 0, 0)*(1.0f - t) + hs_coef(hs, 1, 0)*t)*amt;\n\
+         \x20 float3 fs = k0*1.0f;\n\
+         \x20 fs += ((hs_coef(hs, 0, 1)*(1.0f - t) + hs_coef(hs, 1, 1)*t)*amt)*c1;\n\
+         \x20 fs += ((hs_coef(hs, 0, 2)*(1.0f - t) + hs_coef(hs, 1, 2)*t)*amt)*s1;\n\
+         \x20 fs += ((hs_coef(hs, 0, 3)*(1.0f - t) + hs_coef(hs, 1, 3)*t)*amt)*c2h;\n\
+         \x20 fs += ((hs_coef(hs, 0, 4)*(1.0f - t) + hs_coef(hs, 1, 4)*t)*amt)*s2h;\n\
+         \x20 fs += ((hs_coef(hs, 0, 5)*(1.0f - t) + hs_coef(hs, 1, 5)*t)*amt)*c3h;\n\
+         \x20 fs += ((hs_coef(hs, 0, 6)*(1.0f - t) + hs_coef(hs, 1, 6)*t)*amt)*s3h;\n\
+         \x20 float w = c2/(c2 + {});\n",
+        lit(HUE_SHAPE_MID),
+        lit(HUE_SHAPE_BLEND_P),
+        lit(HUE_SHAPE_C0 * HUE_SHAPE_C0),
+    );
+    f.push_str("// The shaped RGB ratios.\n__DEVICE__ float3 hue_shape(float3 rgb, float tsn, int hs, float amt) {\n");
+    f.push_str(&head.replace("{RET}", "rgb"));
+    f.push_str("  float gain = _exp2f(k0.x + w*(fs.x - k0.x));\n  float d = w*fs.y;\n  float cd = _cosf(d);\n  float sd = _sinf(d);\n");
+    f.push_str("  float u2 = c*gain*(c1*cd - s1*sd);\n  float v2 = c*gain*(s1*cd + c1*sd);\n");
+    f.push_str("  float m = (rgb.x + rgb.y + rgb.z)/3.0f;\n  float g = m + 2.0f*v2/3.0f;\n  float rb = 3.0f*m - g;\n");
+    f.push_str("  return make_float3((rb + u2)/2.0f, g, (rb - u2)/2.0f);\n}\n\n");
+    f.push_str("// The factor on the tonescale norm.\n__DEVICE__ float hue_shape_lum(float3 rgb, float tsn, int hs, float amt) {\n");
+    f.push_str(&head.replace("{RET}", "1.0f"));
+    f.push_str("  return _exp2f(w*w*fs.z);\n}\n\n");
+
+    let at = "/* Tone Tint (added by LUT Matrix)";
+    let mut src = replace_once(&src, at, &format!("{f}{at}"), "tone tint functions")?;
+    src = replace_once(
+        &src,
+        "  rgb = sdivf3f(rgb, tsn);\n",
+        "  rgb = sdivf3f(rgb, tsn);\n\n  // Hue Shaping (added by LUT Matrix)\n  if (hs >= 0) {\n    float hs_l = hue_shape_lum(rgb, tsn, hs, _hs_amt);\n    rgb = hue_shape(rgb, tsn, hs, _hs_amt);\n    tsn *= hs_l;\n  }\n",
+        "rgb ratios",
+    )?;
+    Ok(src)
+}
+
 /// Append [`ADDED_DISPLAY_ENCODINGS`] to the Display Encoding Preset menu, each with a
 /// branch after the last stock one setting surround, display gamut and EOTF.
 fn add_display_encodings(src: String) -> Result<String, WriteError> {
@@ -335,7 +422,7 @@ mod tests {
         let mut look = LookParams::preset(3).unwrap();
         look.tn_con = 1.234_567_9;
         look.brl_r = -1e-7;
-        LutMatchPreset { name: name.into(), look, grey_nits: 7.3, source: "x.cube".into(), tone_tint: None }
+        LutMatchPreset { name: name.into(), look, grey_nits: 7.3, source: "x.cube".into(), tone_tint: None, hue_shape: None }
     }
 
     #[test]
@@ -384,6 +471,26 @@ mod tests {
         // Without tinted presets the menu has just USE LOOK PRESET and Off.
         let d = lut_match_dctl(&[preset("Plain")], "").unwrap();
         assert!(d.contains("{_tt0, _tt1}, {USE LOOK PRESET, Off})"));
+    }
+
+    #[test]
+    fn writes_hue_shape_menu_tables_and_call() {
+        let mut hs = HueShape::default();
+        hs.c[1][6] = [0.05, -0.02, 0.01];
+        let a = LutMatchPreset { hue_shape: Some(hs), ..preset("Shaped") };
+        let d = lut_match_dctl(&[preset("Plain"), a], "").unwrap();
+        assert!(d.contains("DEFINE_UI_PARAMS(_hs, Hue Shaping, DCTLUI_COMBO_BOX, 0, {_hs0, _hs1, _hs2}, {USE LOOK PRESET, Off, Shaped})"));
+        assert!(d.contains("DEFINE_UI_PARAMS(_hs_amt, Hue Shaping Amount, DCTLUI_SLIDER_FLOAT, 1.0, 0.0, 1.0, 0.01)"));
+        assert_eq!(d.matches("    hs = 0;").count(), 1);
+        assert!(d.contains("  int hs = -1;"));
+        assert!(d.contains("  if (_hs==1) hs = -1;\n  else if (_hs>=2) hs = _hs - 2;\n"));
+        assert!(d.contains("      return make_float3(0.05f, -0.02f, 0.01f);"));
+        assert!(d.contains("  rgb = sdivf3f(rgb, tsn);\n\n  // Hue Shaping (added by LUT Matrix)\n  if (hs >= 0) {"));
+        assert!(d.contains("__DEVICE__ float3 hue_shape(float3 rgb, float tsn, int hs, float amt) {"));
+        assert!(d.contains("__DEVICE__ float hue_shape_lum(float3 rgb, float tsn, int hs, float amt) {"));
+        // A shaping outside its bounds (where the no-fold guarantee ends) is refused.
+        hs.c[0][1][0] = 1.0;
+        assert!(lut_match_dctl(&[LutMatchPreset { hue_shape: Some(hs), ..preset("Bad") }], "").is_err());
     }
 
     #[test]

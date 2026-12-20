@@ -159,6 +159,12 @@ pub struct Config {
     /// Tone Tint Amount, 0…1.
     #[serde(default = "one")]
     pub tone_tint_amount: f32,
+    /// Hue Shaping (None: off, as stock OpenDRT; D52).
+    #[serde(default)]
+    pub hue_shape: Option<crate::shape::HueShape>,
+    /// Hue Shaping Amount, 0…1.
+    #[serde(default = "one")]
+    pub hue_shape_amount: f32,
 }
 
 /// The DCTL's preset menus.
@@ -254,6 +260,8 @@ impl Config {
             clamp: true,
             tone_tint: None,
             tone_tint_amount: 1.0,
+            hue_shape: None,
+            hue_shape_amount: 1.0,
         })
     }
 }
