@@ -198,6 +198,24 @@
         </div>
         <div class="value"><Toggle bind:checked={app.match.hue_shape} label="Hue Shaping" /></div>
       </div>
+      {#if app.match.hue_shape}
+        <div class="row">
+          <div class="label">
+            Noise limit<div class="sub">Keep Hue Shaping from making footage noisier than the LUT, at a small cost in match</div>
+          </div>
+          <div class="value">
+            <Segmented
+              bind:value={app.match.hue_shape_noise}
+              label="Noise limit"
+              options={[
+                { value: 0, label: "Off" },
+                { value: 1, label: "Normal" },
+                { value: 2, label: "Strict" },
+              ]}
+            />
+          </div>
+        </div>
+      {/if}
       <div class="row">
         <div class="label">Effort</div>
         <div class="value">
@@ -304,6 +322,18 @@
               <div class="sub num">sharpest transition {fmt(m.safety.roughness, 3)} vs {fmt(m.safety.stock_roughness, 3)} for stock</div>
             </div>
           </div>
+          {#if m.noise}
+            {@const quiet = m.noise.brightness_p95 <= 1.3}
+            <div class="row" class:bad={!quiet}>
+              <Icon name={quiet ? "check" : "warn"} />
+              <div class="label">
+                No noisier than the LUT
+                <div class="sub num">
+                  brightness noise ×{fmt(m.noise.brightness_p95, 2)}, colour ×{fmt(m.noise.colour_p95, 2)} of the LUT's on low-chroma colours (95th percentile)
+                </div>
+              </div>
+            </div>
+          {/if}
           {#if m.safety.folds !== undefined}
             <div class="row" class:bad={!foldsOk}>
               <Icon name={foldsOk ? "check" : "warn"} />

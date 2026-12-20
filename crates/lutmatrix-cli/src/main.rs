@@ -223,6 +223,9 @@ enum OdrtCmd {
         /// the DCTL); the look parameters alone then follow the LUT's colours.
         #[arg(long)]
         no_hue_shape: bool,
+        /// How hard Hue Shaping is kept from adding noise: 0 off, 1 default, 2 stricter.
+        #[arg(long, default_value_t = 1.0)]
+        hue_shape_noise: f64,
         /// Don't refit away folds (places where neighbouring colours swap order) that the
         /// fit leaves.
         #[arg(long)]
@@ -512,6 +515,12 @@ fn print_match(m: &OpenDrtMatch) {
         s.folds,
         s.stock_folds
     );
+    if let Some(n) = &m.noise {
+        println!(
+            "  {:<15} vs the LUT on low-chroma colours: brightness ×{:.2} (95th percentile, worst ×{:.2}), colour ×{:.2} (worst ×{:.2})",
+            "Noise", n.brightness_p95, n.brightness_max, n.colour_p95, n.colour_max
+        );
+    }
     for r in s.reversals.iter().take(5) {
         println!("  {:<15}   {}: luminance falls {:.1}% at {:+.2} stops", "", r.colour, r.drop_percent, r.at_stops);
     }
@@ -701,6 +710,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             no_auto_freeze,
             no_tone_tint,
             no_hue_shape,
+            hue_shape_noise,
             no_fold_guard,
             out,
             json,
@@ -722,6 +732,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 auto_freeze_brilliance: !no_auto_freeze,
                 tone_tint: !no_tone_tint,
                 hue_shape: !no_hue_shape,
+                hue_shape_noise,
                 fold_guard: !no_fold_guard,
                 ..MatchSettings::default()
             };

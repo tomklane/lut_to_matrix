@@ -238,6 +238,8 @@ by smooth curves around the hue circle, faded out towards neutral, for shadows a
 highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
 hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
 Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
+A **noise limit** keeps it from making footage noisier than the LUT (Off / Normal /
+Strict, `--hue-shape-noise 0/1/2`); the report compares the fit's noise with the LUT's.
 The report compares the stock Standard look, the best unmodified preset and the fit, and
 runs safety checks (output range, luminance never falling as exposure rises, smoothness,
 no folds). A **fold** is a place where neighbouring colours swap order, which shows as an

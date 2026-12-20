@@ -231,6 +231,8 @@ export interface MatchSettings {
   tone_tint: boolean;
   /** Add Hue Shaping: per-hue chroma, hue and brightness, with its own menu in the DCTL. */
   hue_shape: boolean;
+  /** Keep Hue Shaping from adding noise: 0 off, 1 default, 2 stricter. */
+  hue_shape_noise: number;
   /** Refit away folds (neighbouring colours swapping order) the fit leaves. */
   fold_guard: boolean;
   threads: number;
@@ -247,6 +249,7 @@ export const defaultMatchSettings: MatchSettings = {
   auto_freeze_brilliance: true,
   tone_tint: true,
   hue_shape: true,
+  hue_shape_noise: 1,
   fold_guard: true,
   threads: 0,
 };
@@ -284,6 +287,8 @@ export interface OpenDrtMatch {
     folds?: number;
     stock_folds?: number;
   };
+  /** The fit's noise against the LUT's on low-chroma colours (absent in older reports). */
+  noise?: { brightness_p95: number; brightness_max: number; colour_p95: number; colour_max: number } | null;
   notes: string[];
   seconds: number;
 }
