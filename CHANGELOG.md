@@ -22,6 +22,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   shaping) and a **Hue Shaping Amount** slider, bit-identical to the app's OpenDRT. Presets
   store their shaping; the batch CSV has a `hue_shape` column. CLI: `--no-hue-shape`.
 
+### Changed
+- The fold guard runs up to ten rounds (was four), doubling its penalty after the fourth,
+  and keeps the result with the fewest folds; a shaped fit that still folds falls back to
+  the plain fit when that has fewer (D52).
+
 ## [0.13.1] - 2026-12-20
 
 ### Fixed

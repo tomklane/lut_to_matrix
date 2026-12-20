@@ -908,6 +908,12 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   per stop). Bounds hold for any blend of the two sets and any amount ≤ 1. Tests check
   every property at 120 corners of the coefficient box. The writer refuses a shaping
   outside its bounds. The fold scan and guard (D51) still run on the whole OpenDRT.
+- **Fold guard, made sturdier with 0.14:** a shaped fit of a folding test LUT kept 3 folds
+  after the four rounds on CI's machines (0 locally: floating-point differences send the
+  optimiser down another path). The guard now runs up to ten rounds, doubling the penalty
+  weight every round after the fourth, and returns the result with the fewest folds (then
+  the lowest error) of all rounds. If the shaped fit still folds, the guarded plain fit is
+  used when it has fewer, with a note.
 - **Fit:** after the plain fit, every look value and the 42 coefficients together, from no
   shaping, on a denser set: 36 hues × 0.2…0.95 of the camera ∩ display limit at −4…+3 stops
   and 24 hues × 0.6…0.95 of the camera limit at −2…+2 stops, grays weighted 14 (their

@@ -196,10 +196,11 @@ fn fold_scan(cfg: &Config, grid: &[[f32; 3]], margin: f64, threads: usize) -> Ve
 
 /// The fold guard pushes the determinant at least this far above 0.
 const FOLD_MARGIN: f64 = 2e-3;
-/// Penalty per unit of normalised determinant below the margin (ΔE units).
+/// Penalty per unit of normalised determinant below the margin (ΔE units), first rounds.
 const FOLD_WEIGHT: f64 = 400.0;
-/// Fold guard rounds (scan, add folds to the penalty set, refit).
-const FOLD_ROUNDS: usize = 4;
+/// Fold guard rounds (scan, add folds to the penalty set, refit); the weight is doubled
+/// every round after the fourth.
+const FOLD_ROUNDS: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Safety {
@@ -817,12 +818,20 @@ pub fn match_opendrt(
         let mut set: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut cfg = cfg0;
         let per_exposure = FOLD_HUES * FOLD_SATS;
-        for _ in 0..FOLD_ROUNDS {
+        // The result with the fewest folds (then the lowest error) so far.
+        let mut best: Option<(usize, f64, Config)> = None;
+        for round in 0..FOLD_ROUNDS {
             // Only a real fold starts (or continues) the guard; the margin then keeps the
             // refit from stopping right at the edge.
-            if fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).is_empty() {
+            let folds = fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).len();
+            let err = p.weighted(&cfg);
+            if best.as_ref().is_none_or(|b| (folds, err) < (b.0, b.1)) {
+                best = Some((folds, err, cfg));
+            }
+            if folds == 0 {
                 break;
             }
+            let weight = FOLD_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
             let bad = fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN, p.threads);
             for i in bad {
                 let (e, rest) = (i / per_exposure, i % per_exposure);
@@ -842,18 +851,43 @@ pub fn match_opendrt(
                 let c = tinted(vars.apply(&c0, u));
                 let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
                 let d = OpenDrt::new(&c);
-                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| FOLD_WEIGHT * (FOLD_MARGIN - v).max(0.0))));
+                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
                 r
             };
             let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), p.threads, 1e-2);
             cfg = tinted(vars.apply(&c0, &u));
         }
-        cfg
+        let folds = fold_scan(&cfg, &fold_grid_pts, 0.0, p.threads).len();
+        let err = p.weighted(&cfg);
+        match best {
+            Some(b) if (b.0, b.1) < (folds, err) => b.2,
+            _ => cfg,
+        }
+    };
+
+    // Shaping and fold guard after the plain fit. Should the shaped fit keep a fold the guard
+    // couldn't remove, the guarded plain fit is used when it has fewer.
+    let finish = |plain: Config, freeze: &[String], notes: &mut Vec<String>| -> Config {
+        let cfg = fold_fix(shape_fit(plain, freeze), freeze);
+        if cfg.hue_shape.is_none() || !settings.fold_guard {
+            return cfg;
+        }
+        let n = fold_scan(&cfg, &fold_grid_pts, 0.0, nthreads).len();
+        if n == 0 {
+            return cfg;
+        }
+        let alt = fold_fix(plain, freeze);
+        if fold_scan(&alt, &fold_grid_pts, 0.0, nthreads).len() < n {
+            notes.push(format!("Hue Shaping left {n} fold(s) the fold guard couldn't remove; fitted without it"));
+            alt
+        } else {
+            cfg
+        }
     };
 
     let mut frozen = settings.freeze.clone();
     let (mut cfg, mut start) = fit(&frozen);
-    cfg = fold_fix(shape_fit(cfg, &frozen), &frozen);
+    cfg = finish(cfg, &frozen, &mut notes);
     let mut safety = safety_checks(&cfg, &ring_space, &output);
     if !safety.reversals.is_empty() && settings.auto_freeze_brilliance && !frozen.iter().any(|f| f == "brl") {
         notes.push(format!(
@@ -862,7 +896,7 @@ pub fn match_opendrt(
         ));
         frozen.push("brl".into());
         (cfg, start) = fit(&frozen);
-        cfg = fold_fix(shape_fit(cfg, &frozen), &frozen);
+        cfg = finish(cfg, &frozen, &mut notes);
         safety = safety_checks(&cfg, &ring_space, &output);
     }
     if !safety.reversals.is_empty() {
