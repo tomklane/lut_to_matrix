@@ -1285,9 +1285,9 @@ mod tests {
     fn hue_shaping_follows_a_hue_twist() {
         let mut want = Config::from_presets(&Presets::default()).unwrap();
         let mut hs = HueShape::default();
-        for band in 0..2 {
-            hs.c[band][1] = [0.15, 0.05, 0.0]; // more chroma in reds, less in cyans; rotation
-            hs.c[band][4] = [0.0, -0.04, 0.03];
+        for band in &mut hs.c {
+            band[1] = [0.15, 0.05, 0.0]; // more chroma in reds, less in cyans; rotation
+            band[4] = [0.0, -0.04, 0.03];
         }
         want.hue_shape = Some(hs);
         let drt = OpenDrt::new(&want);
