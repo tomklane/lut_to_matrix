@@ -26,11 +26,11 @@
   // Shaping); the last three cap the worst colour's brightness noise against the LUT's.
   type NoiseLevel = "off" | "balanced" | "quieter" | "plus20" | "plus10" | "lut";
   const noiseLevels: { id: NoiseLevel; label: string; hint: string; shaping: number; cap: number | null; shapeOnly?: boolean }[] = [
-    { id: "off", label: "Off", hint: "No noise check: closest match", shaping: 0, cap: null },
+    { id: "off", label: "Off", hint: "No noise check", shaping: 0, cap: null },
     { id: "balanced", label: "Balanced", hint: "Keeps Hue Shaping from adding noise; typical noise about the LUT's", shaping: 1, cap: null, shapeOnly: true },
     { id: "quieter", label: "Quieter", hint: "Pushes typical noise a little under the LUT's; a few colours can still be noisier", shaping: 2, cap: null, shapeOnly: true },
-    { id: "plus20", label: "At most +20%", hint: "No colour gets more than 20% more brightness noise than the LUT gives it. Costs some match; fits take about a minute", shaping: 1, cap: 1.2 },
-    { id: "plus10", label: "At most +10%", hint: "No colour gets more than 10% more brightness noise than the LUT. Costs more match; fits take a minute or two", shaping: 1, cap: 1.1 },
+    { id: "plus20", label: "At most +20%", hint: "No colour gets more than 20% more brightness noise than the LUT gives it. Costs a little match; fits take about a minute", shaping: 1, cap: 1.2 },
+    { id: "plus10", label: "At most +10%", hint: "No colour gets more than 10% more brightness noise than the LUT. Costs some match; fits take a minute or two", shaping: 1, cap: 1.1 },
     { id: "lut", label: "No more than the LUT", hint: "No colour gets more brightness noise than the LUT gives it. Costs the most match; fits take a few minutes", shaping: 1, cap: 1.0 },
   ];
   function getNoise(): NoiseLevel {
@@ -148,7 +148,7 @@
             label: "Fitted",
             sub: `grey ${fmt(m.config.grey_nits)} nits${m.frozen.length ? ` · frozen: ${m.frozen.join(", ")}` : ""}${
               tintOn ? " · with Tone Tint" : ""
-            }${shapeOn ? " · with Hue Shaping" : ""}`,
+            }${shapeOn ? (m?.config.hue_shape?.spline ? " · with Hue Shaping (TPS3D)" : " · with Hue Shaping") : ""}`,
             s: m.fitted,
           },
         ]
@@ -221,6 +221,14 @@
         </div>
         <div class="value"><Toggle bind:checked={app.match.hue_shape} label="Hue Shaping" /></div>
       </div>
+      {#if app.match.hue_shape}
+        <div class="row">
+          <div class="label">
+            TPS3D<div class="sub">Second pass of Hue Shaping: follows hue warping that changes with exposure and saturation. Checked for folds, sharp edges and noise; weakened or left out if it would add any</div>
+          </div>
+          <div class="value"><Toggle bind:checked={app.match.hue_spline} label="TPS3D" /></div>
+        </div>
+      {/if}
       <div class="row">
         <div class="label">
           Noise<div class="sub">

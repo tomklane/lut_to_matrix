@@ -154,6 +154,9 @@ struct BatchArgs {
     /// See `opendrt fit --no-hue-shape`.
     #[arg(long)]
     no_hue_shape: bool,
+    /// See `opendrt fit --no-tps`.
+    #[arg(long)]
+    no_tps: bool,
     /// Keep brilliance at the start preset.
     #[arg(long)]
     freeze_brilliance: bool,
@@ -224,6 +227,10 @@ enum OdrtCmd {
         /// the DCTL); the look parameters alone then follow the LUT's colours.
         #[arg(long)]
         no_hue_shape: bool,
+        /// Leave out Hue Shaping's TPS3D part (hue warping that changes with exposure and
+        /// saturation).
+        #[arg(long)]
+        no_tps: bool,
         /// How hard Hue Shaping is kept from adding noise: 0 off, 1 default, 2 stricter.
         #[arg(long, default_value_t = 1.0)]
         hue_shape_noise: f64,
@@ -494,7 +501,11 @@ fn print_match(m: &OpenDrtMatch) {
     if !m.frozen.is_empty() {
         println!("  {:<15} {}", "Frozen", m.frozen.join(", "));
     }
-    println!("  {:<15} {}", "Hue Shaping", if m.config.hue_shape.is_some() { "on (its own menu in the DCTL)" } else { "off" });
+    println!("  {:<15} {}", "Hue Shaping", match m.config.hue_shape {
+        Some(hs) if hs.spline.is_some() => "on, with TPS3D (its own menu in the DCTL)",
+        Some(_) => "on, without TPS3D (its own menu in the DCTL)",
+        None => "off",
+    });
     if !m.gray_axis.is_empty() {
         let tint = if m.config.tone_tint.is_some() { "Tone Tint on" } else { "Tone Tint off" };
         println!("  {:<15} cast from D65 by exposure, Δu′v′: the LUT, then the fitted OpenDRT ({tint})", "Gray axis");
@@ -624,6 +635,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         auto_freeze_brilliance: !a.freeze_brilliance,
         tone_tint: !a.no_tone_tint,
         hue_shape: !a.no_hue_shape,
+        hue_spline: !a.no_tps,
         ..MatchSettings::default()
     };
     let store = if a.save {
@@ -716,6 +728,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             no_auto_freeze,
             no_tone_tint,
             no_hue_shape,
+            no_tps,
             hue_shape_noise,
             noise_cap,
             no_fold_guard,
@@ -739,6 +752,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 auto_freeze_brilliance: !no_auto_freeze,
                 tone_tint: !no_tone_tint,
                 hue_shape: !no_hue_shape,
+                hue_spline: !no_tps,
                 hue_shape_noise,
                 noise_cap,
                 fold_guard: !no_fold_guard,

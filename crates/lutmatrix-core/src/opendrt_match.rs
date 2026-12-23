@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::difference::{Metric, Scorer};
+use crate::hue_spline::{self, SplineFit};
 use crate::gray_axis::{GrayAxis, GrayPoint, VISIBLE_DUV};
 use crate::lut::{Interpolation, Transform};
 use crate::math::{whites, Mat3, Vec3};
@@ -73,6 +74,9 @@ pub struct MatchSettings {
     /// Add Hue Shaping (D52): per-hue chroma, hue and brightness on OpenDRT's RGB ratios,
     /// fitted after the look parameters, together with them, on a denser sample set.
     pub hue_shape: bool,
+    /// Add Hue Shaping's TPS3D part (D56): a thin-plate spline on the shaped colours, for
+    /// hue warping that changes with exposure and saturation. Needs `hue_shape`.
+    pub hue_spline: bool,
     /// Keep Hue Shaping from adding noise (D53): 0 off; 1 (default) holds the fit's
     /// brightness and colour noise near the LUT's on low-chroma colours from −6 to +3 stops.
     pub hue_shape_noise: f64,
@@ -101,6 +105,7 @@ impl Default for MatchSettings {
             auto_freeze_brilliance: true,
             tone_tint: true,
             hue_shape: true,
+            hue_spline: true,
             hue_shape_noise: 1.0,
             noise_cap: None,
             fold_guard: true,
@@ -198,14 +203,14 @@ fn fold_scan_grid(ring_space: &InputSpace, output: &OutputSpace) -> Vec<[f32; 3]
 }
 
 /// Indices of `grid` whose normalised determinant is below `margin`.
-fn fold_scan(cfg: &Config, grid: &[[f32; 3]], margin: f64, threads: usize) -> Vec<usize> {
+pub(crate) fn fold_scan(cfg: &Config, grid: &[[f32; 3]], margin: f64, threads: usize) -> Vec<usize> {
     let d = OpenDrt::new(cfg);
     let flags = parallel_map(&(0..grid.len()).collect::<Vec<_>>(), threads, |&i| fold_measure(&d, grid[i]).is_some_and(|v| v < margin));
     flags.iter().enumerate().filter(|(_, f)| **f).map(|(i, _)| i).collect()
 }
 
 /// The fold guard pushes the determinant at least this far above 0.
-const FOLD_MARGIN: f64 = 2e-3;
+pub(crate) const FOLD_MARGIN: f64 = 2e-3;
 /// Penalty per unit of normalised determinant below the margin (ΔE units), first rounds.
 const FOLD_WEIGHT: f64 = 400.0;
 /// Fold guard rounds (scan, add folds to the penalty set, refit); the weight is doubled
@@ -285,13 +290,13 @@ pub struct NoiseReport {
 /// Camera noise for the noise checks (D53), one sigma per channel in camera-linear light:
 /// photon noise growing with √level (0.00036 at 18 % gray) plus a floor of 0.0004. Only
 /// ratios to the LUT's response are used, and those hardly depend on the scale.
-fn camera_noise(x: f64) -> f64 {
+pub(crate) fn camera_noise(x: f64) -> f64 {
     0.002 * 0.18 * (x.max(0.0) / 0.18).sqrt() + 0.0004
 }
 
 /// The (brightness, colour) noise a transform `f` (camera-linear → CIELAB) gives camera
 /// noise at `cam`: central differences of ± one sigma per channel, summed in quadrature.
-fn noise_response(f: &dyn Fn(&Vec3) -> Vec3, cam: &Vec3) -> (f64, f64) {
+pub(crate) fn noise_response(f: &dyn Fn(&Vec3) -> Vec3, cam: &Vec3) -> (f64, f64) {
     let (mut vl, mut vc) = (0.0, 0.0);
     for (k, x) in [cam.x, cam.y, cam.z].into_iter().enumerate() {
         let s = camera_noise(x);
@@ -1068,6 +1073,36 @@ pub fn match_opendrt(
         cfg = finish(cfg, &frozen, &mut notes);
         safety = safety_checks(&cfg, &ring_space, &output);
     }
+    // Hue Shaping's TPS3D part (D56), with everything else fixed.
+    if settings.hue_spline && cfg.hue_shape.is_some() {
+        let cams: Vec<Vec3> = hue_spline::training(&input, &ring_space, &output).into_iter().filter(|c| in_lut(c)).collect();
+        let targets: Vec<Vec3> = cams.iter().map(|c| target(&input.encode(c))).collect();
+        let spline = SplineFit {
+            cfg,
+            input,
+            ring_space,
+            output,
+            scorer,
+            cams: &cams,
+            targets: &targets,
+            noise_pts: &grid_pts,
+            noise_ref: &grid_ref,
+            noise_limit: settings.hue_shape_noise,
+            noise_cap: cap,
+            fold_grid: &fold_grid_pts,
+            stock_roughness: safety.stock_roughness,
+            threads: nthreads,
+        };
+        match spline.fit() {
+            Ok(s) => {
+                if let Some(hs) = cfg.hue_shape.as_mut() {
+                    hs.spline = Some(s);
+                }
+                safety = safety_checks(&cfg, &ring_space, &output);
+            }
+            Err(e) => notes.push(format!("Hue Shaping without TPS3D: {e}")),
+        }
+    }
     if !safety.reversals.is_empty() {
         notes.push(format!("luminance still falls with exposure for {} colour(s)", safety.reversals.len()));
     }
@@ -1157,7 +1192,7 @@ pub fn match_opendrt(
     })
 }
 
-fn parallel_map<T: Sync, R: Send + Default + Clone>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn parallel_map<T: Sync, R: Send + Default + Clone>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let mut out = vec![R::default(); items.len()];
     let chunk = items.len().div_ceil(threads.max(1)).max(1);
     std::thread::scope(|sc| {
@@ -1173,9 +1208,8 @@ fn parallel_map<T: Sync, R: Send + Default + Clone>(items: &[T], threads: usize,
     out
 }
 
-/// Output luminance (cd/m²) of OpenDRT for scene XYZ.
-fn drt_nits(drt: &OpenDrt, output: &OutputSpace, xyz: &Vec3) -> f64 {
-    let o = drt.apply(to_di(xyz));
+/// Output luminance (cd/m²) of a display code.
+pub(crate) fn code_nits(output: &OutputSpace, o: [f32; 3]) -> f64 {
     let c = Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64);
     (output.rgb_to_xyz() * output.decode(&c)).y
 }
@@ -1185,6 +1219,32 @@ fn drt_nits(drt: &OpenDrt, output: &OutputSpace, xyz: &Vec3) -> f64 {
 /// camera limit) taken at 18% gray and scaled with exposure.
 pub fn exposure_reversals(cfg: &Config, ring_space: &InputSpace, output: &OutputSpace) -> Vec<Reversal> {
     let drt = OpenDrt::new(cfg);
+    let mut out = Vec::new();
+    for (name, sweep) in exposure_sweeps(ring_space, output) {
+        let mut prev: Option<f64> = None;
+        let mut worst: Option<(f64, f64)> = None;
+        for (k, p) in sweep.iter().enumerate() {
+            let y = code_nits(output, drt.apply(*p));
+            if let Some(py) = prev {
+                // Allow float noise and the flat top of a clipped output.
+                if y < py * (1.0 - 2e-3) - 1e-4 {
+                    let drop = 100.0 * (py - y) / py;
+                    if worst.is_none_or(|w| drop > w.1) {
+                        worst = Some((-8.0 + (k - 1) as f64 / 8.0, drop));
+                    }
+                }
+            }
+            prev = Some(y);
+        }
+        if let Some((at, drop)) = worst {
+            out.push(Reversal { colour: name, at_stops: at, drop_percent: drop });
+        }
+    }
+    out
+}
+
+/// The sweeps [`exposure_reversals`] looks at: a name, and the input (DI) at each ⅛ stop.
+pub(crate) fn exposure_sweeps(ring_space: &InputSpace, output: &OutputSpace) -> Vec<(String, Vec<[f32; 3]>)> {
     let mut colours = vec![("gray".to_string(), whites::D65.to_xyz() * 0.18)];
     for (limit, sats, what) in [
         (RingLimit::CameraAndDisplay, vec![0.5, 0.95], "display"),
@@ -1197,73 +1257,56 @@ pub fn exposure_reversals(cfg: &Config, ring_space: &InputSpace, output: &Output
             }
         }
     }
-    let mut out = Vec::new();
-    for (name, x) in colours {
-        let mut prev: Option<(f64, f64)> = None;
-        let mut worst: Option<(f64, f64)> = None;
-        for k in 0..=128 {
-            let s = -8.0 + k as f64 / 8.0;
-            let y = drt_nits(&drt, output, &(x * 2f64.powf(s)));
-            if let Some((ps, py)) = prev {
-                // Allow float noise and the flat top of a clipped output.
-                if y < py * (1.0 - 2e-3) - 1e-4 {
-                    let drop = 100.0 * (py - y) / py;
-                    if worst.is_none_or(|w| drop > w.1) {
-                        worst = Some((ps, drop));
-                    }
-                }
-            }
-            prev = Some((s, y));
-        }
-        if let Some((at, drop)) = worst {
-            out.push(Reversal { colour: name, at_stops: at, drop_percent: drop });
-        }
-    }
-    out
+    colours.into_iter().map(|(name, x)| (name, (0..=128).map(|k| to_di(&(x * 2f64.powf(-8.0 + k as f64 / 8.0)))).collect())).collect()
 }
 
 /// Largest second difference of output code along the lines of an n³ input cube (DaVinci
 /// Intermediate), over inputs inside `ring_space`'s gamut and at most 6 stops over 18%
 /// gray (the training range), ignoring channels that clip.
-fn roughness(cfg: &Config, ring_space: &InputSpace, n: usize) -> f64 {
+pub(crate) fn roughness(cfg: &Config, ring_space: &InputSpace, n: usize) -> f64 {
     let drt = OpenDrt::new(cfg);
-    let to_cam = ring_space.xyz_d65_to_rgb() * davinci::dwg_to_xyz();
-    let v = |i: usize| i as f64 / (n - 1) as f64;
-    let mut cube = vec![([0f32; 3], false); n * n * n];
-    for r in 0..n {
-        for g in 0..n {
-            for b in 0..n {
-                let lin = Vec3::new(v(r), v(g), v(b)).map(di_decode);
-                let real = (to_cam * lin).min() >= 0.0 && lin.max() <= 0.18 * 64.0;
-                cube[(r * n + g) * n + b] = (drt.apply([v(r) as f32, v(g) as f32, v(b) as f32]), real);
+    let mut worst = 0f64;
+    for l in roughness_lines(ring_space, n) {
+        let o = l.map(|p| drt.apply(p));
+        for c in 0..3 {
+            // A channel clipping at 0 or 1 is a kink in every look; skip it.
+            if o.iter().any(|x| x[c] <= 1e-6 || x[c] >= 1.0 - 1e-6) {
+                continue;
             }
+            worst = worst.max((o[0][c] - 2.0 * o[1][c] + o[2][c]).abs() as f64);
         }
     }
-    let at = |r: usize, g: usize, b: usize| cube[(r * n + g) * n + b];
-    let mut worst = 0f64;
+    worst
+}
+
+/// Every three neighbours along a line of the cube [`roughness`] looks at.
+pub(crate) fn roughness_lines(ring_space: &InputSpace, n: usize) -> Vec<[[f32; 3]; 3]> {
+    let to_cam = ring_space.xyz_d65_to_rgb() * davinci::dwg_to_xyz();
+    let v = |i: usize| i as f64 / (n - 1) as f64;
+    let real: Vec<bool> = (0..n * n * n)
+        .map(|i| {
+            let lin = Vec3::new(v(i / n / n), v(i / n % n), v(i % n)).map(di_decode);
+            (to_cam * lin).min() >= 0.0 && lin.max() <= 0.18 * 64.0
+        })
+        .collect();
+    let mut out = Vec::new();
     for a in 0..n {
         for b in 0..n {
             for i in 1..n - 1 {
-                for (p, q, s) in [
-                    (at(i - 1, a, b), at(i, a, b), at(i + 1, a, b)),
-                    (at(a, i - 1, b), at(a, i, b), at(a, i + 1, b)),
-                    (at(a, b, i - 1), at(a, b, i), at(a, b, i + 1)),
-                ] {
-                    if !(p.1 && q.1 && s.1) {
-                        continue;
-                    }
-                    for c in 0..3 {
-                        // A channel clipping at 0 or 1 is a kink in every look; skip it.
-                        if [p.0[c], q.0[c], s.0[c]].iter().any(|x| *x <= 1e-6 || *x >= 1.0 - 1e-6) {
-                            continue;
-                        }
-                        worst = worst.max((p.0[c] - 2.0 * q.0[c] + s.0[c]).abs() as f64);
+                for axis in 0..3 {
+                    let l = [i - 1, i, i + 1].map(|i| match axis {
+                        0 => [i, a, b],
+                        1 => [a, i, b],
+                        _ => [a, b, i],
+                    });
+                    if l.iter().all(|p| real[(p[0] * n + p[1]) * n + p[2]]) {
+                        out.push(l.map(|p| p.map(|i| v(i) as f32)));
                     }
                 }
             }
         }
     }
-    worst
+    out
 }
 
 pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &OutputSpace) -> Safety {
@@ -1310,6 +1353,7 @@ pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &Outp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lutmatrix_opendrt::HueSpline;
     use crate::lut::FnTransform;
     use crate::spaces::DisplayTransfer;
 
@@ -1474,7 +1518,8 @@ mod tests {
             Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let on = MatchSettings { max_iterations: 20, starts: 1, auto_freeze_brilliance: false, ..MatchSettings::default() };
+        // Without TPS3D, whose own limits would clear the folds too.
+        let on = MatchSettings { max_iterations: 20, starts: 1, auto_freeze_brilliance: false, hue_spline: false, ..MatchSettings::default() };
         let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { fold_guard: false, ..on.clone() }).unwrap();
         let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
         eprintln!("off folds {} mean {:.3}; on folds {} mean {:.3}", off.safety.folds, off.fitted.mean, m.safety.folds, m.fitted.mean);
@@ -1545,5 +1590,46 @@ mod tests {
         // A cap the fit can reach is held.
         let c = match_opendrt(&lut, None, input, rec709(), &MatchSettings { noise_cap: Some(1.25), ..free.clone() }).unwrap();
         assert!(c.noise.unwrap().brightness_max <= 1.25 * 1.01, "{:?}", c.noise);
+    }
+
+    /// A "LUT" whose hues turn one way in the shadows and the other in the highlights, by
+    /// saturation: TPS3D follows it much better than the curves alone, adds no folds with
+    /// any tonescale, and leaves grays alone.
+    #[test]
+    fn hue_spline_follows_warping_by_level_and_saturation() {
+        let mut want = Config::from_presets(&Presets::default()).unwrap();
+        let w = std::array::from_fn(|i| {
+            let [x, y, s] = lutmatrix_opendrt::spline::HUE_SPLINE_CENTRES[i].map(|v| v as f64);
+            [0.012 * (2.0 * s).sin() * y, -0.012 * (2.0 * s).sin() * x, 0.004 * (3.0 * x).sin()]
+        });
+        want.hue_shape = Some(HueShape { spline: Some(HueSpline::new(1.2, [[0.0; 3]; 2], &w)), ..HueShape::default() });
+        let drt = OpenDrt::new(&want);
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let on = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
+        let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { hue_spline: false, ..on.clone() }).unwrap();
+        let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
+        eprintln!("curves {:?}\nTPS3D {:?} {:?}", off.fitted, m.fitted, m.notes);
+        assert!(off.config.hue_shape.unwrap().spline.is_none());
+        let hs = m.config.hue_shape.unwrap();
+        assert!(hs.spline.is_some(), "{:?}", m.notes);
+        assert!(m.fitted.mean < 0.6 * off.fitted.mean, "{:?} vs {:?}", m.fitted, off.fitted);
+        assert!((m.fitted.gray_mean - off.fitted.gray_mean).abs() < 1e-3);
+        assert!(m.safety.ok(), "{:?}", m.safety);
+        // Other tonescales: no more folds than without the spline.
+        let grid = fold_scan_grid(&input, &rec709());
+        for t in [1, 7, 11] {
+            let mut c = preset_config(&m.config, 0, t, 2, 10.0);
+            let tone = lutmatrix_opendrt::ToneParams::from_look(&c.look);
+            c.look = m.config.look;
+            tone.apply_to(&mut c.look);
+            let mut plain = c;
+            plain.hue_shape.as_mut().unwrap().spline = None;
+            let n = |c: &Config| fold_scan(c, &grid, 0.0, 0).len();
+            assert!(n(&c) <= n(&plain), "tonescale {t}: {} vs {}", n(&c), n(&plain));
+        }
     }
 }

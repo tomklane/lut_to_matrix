@@ -6,6 +6,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-23
+
+### Added
+- **TPS3D in Hue Shaping** (DECISIONS D56), on by default: a thin-plate spline on OpenDRT's
+  colour ratios and scene level that follows a LUT's hue warping where it changes with
+  exposure and saturation. On a print LUT: mean ΔE2000 0.78 (1.57 without), mean hue error
+  on held-out colours 2.2° (5.8° without), brightness noise 1.10× the LUT's (1.17×), no
+  folds, no luminance reversals. Grays never move. The fit limits folds (with any
+  tonescale), sharp transitions, luminance reversals and noise, and the finished spline is
+  weakened or left out if a check gets worse.
+- The noise caps cost far less with it: *At most +20%* / *+10%* / *No more than the LUT*
+  give mean ΔE2000 0.92 / 1.08 / 1.52 on that LUT (1.80 / 2.17 / 3.08 before).
+- The built OpenDRT DCTL carries each preset's TPS3D under its Hue Shaping menu and amount
+  slider, bit-identical to the app's OpenDRT. One DCTL holds up to 72 such presets.
+- App: a TPS3D toggle under Hue Shaping. CLI: `--no-tps`.
+
+### Changed
+- Fits take longer (about 50 s instead of 35 s on two cores). Presets fitted before this
+  version are unchanged until refitted.
+
 ## [0.17.0] - 2026-12-21
 
 ### Added

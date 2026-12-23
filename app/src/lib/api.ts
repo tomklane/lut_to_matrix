@@ -207,6 +207,8 @@ export interface ToneTint {
 /** Hue Shaping coefficients: c[band][i] = (S, H, L) (D52). */
 export interface HueShape {
   c: [number, number, number][][];
+  /** The TPS3D part (D56), absent when fitted without it. */
+  spline?: { radius: number } | null;
 }
 export interface GrayPoint {
   stops: number;
@@ -231,6 +233,8 @@ export interface MatchSettings {
   tone_tint: boolean;
   /** Add Hue Shaping: per-hue chroma, hue and brightness, with its own menu in the DCTL. */
   hue_shape: boolean;
+  /** Hue Shaping's TPS3D part: hue warping that changes with exposure and saturation. */
+  hue_spline: boolean;
   /** Keep Hue Shaping from adding noise: 0 off, 1 default, 2 stricter. */
   hue_shape_noise: number;
   /** Never let brightness noise exceed this many times the LUT's (1.2, 1.1, 1.0); null: no cap. */
@@ -251,6 +255,7 @@ export const defaultMatchSettings: MatchSettings = {
   auto_freeze_brilliance: true,
   tone_tint: true,
   hue_shape: true,
+  hue_spline: true,
   hue_shape_noise: 1,
   noise_cap: null,
   fold_guard: true,

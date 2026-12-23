@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lutmatrix_opendrt::{
-    Config, DisplayGamut, Eotf, HueShape, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
+    Config, DisplayGamut, Eotf, HueShape, HueSpline, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -358,7 +358,13 @@ fn lut_match_dctl_matches_port() {
         // A tint that changes with level (log2 cone gains up to ±0.15).
         let tone_tint = tinted.then(|| ToneTint { lg: std::array::from_fn(|_| std::array::from_fn(|_| 0.3 * rng.next() - 0.15)) });
         // Hue Shaping anywhere in its bounds.
-        let hue_shape = shaped.then(|| HueShape::from_vec(&HueShape::bounds().iter().map(|(lo, hi)| lo + rng.next() * (hi - lo)).collect::<Vec<_>>()));
+        let mut hue_shape = shaped.then(|| HueShape::from_vec(&HueShape::bounds().iter().map(|(lo, hi)| lo + rng.next() * (hi - lo)).collect::<Vec<_>>()));
+        // The fourth preset's shaping has the TPS3D part too.
+        if let (Some(hs), "LUT Match Four") = (hue_shape.as_mut(), name) {
+            let w = std::array::from_fn(|_| std::array::from_fn(|_| 0.04 * rng.next() as f64 - 0.02));
+            let a = std::array::from_fn(|_| std::array::from_fn(|_| 0.2 * rng.next() - 0.1));
+            hs.spline = Some(HueSpline::new(1.1 + 0.2 * rng.next(), a, &w));
+        }
         presets.push(LutMatchPreset { name: name.into(), look: LookParams::from_array(&a), grey_nits: grey, source: "test".into(), tone_tint, hue_shape });
     }
     let tints: Vec<ToneTint> = presets.iter().filter_map(|p| p.tone_tint).collect();
@@ -439,6 +445,12 @@ fn lut_match_dctl_matches_port() {
     off.tone_tint = None;
     let moved = input_set(&on).iter().filter(|i| OpenDrt::new(&on).apply(**i) != OpenDrt::new(&off).apply(**i)).count();
     assert!(moved > 100, "{moved}");
+    let mut four = presets[3].config(&p, 10.0).unwrap();
+    let full = OpenDrt::new(&four);
+    four.hue_shape.as_mut().unwrap().spline = None;
+    let curves = OpenDrt::new(&four);
+    let moved = input_set(&four).iter().filter(|i| full.apply(**i) != curves.apply(**i)).count();
+    assert!(moved > 100, "spline: {moved}");
 }
 
 #[derive(Serialize, Deserialize)]
