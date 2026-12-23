@@ -14,6 +14,7 @@
 
 use crate::params::{Config, Kind, LookParams, Presets, ToneParams, ToneTint, ADDED_DISPLAY_ENCODINGS, TONE_TINT_LO, TONE_TINT_POINTS};
 use crate::shape::{HueShape, HUE_SHAPE_BLEND_P, HUE_SHAPE_C0, HUE_SHAPE_MID, HUE_SHAPE_NC};
+use crate::spline::{HueSpline, HUE_SPLINE_CENTRES, HUE_SPLINE_E2, HUE_SPLINE_N, HUE_SPLINE_PER_STOP, HUE_SPLINE_STEPS, HUE_SPLINE_STOPS};
 use crate::transform::{MATRIX_BRADFORD, MATRIX_BRADFORD_INV};
 use crate::M3;
 use crate::DCTL_SOURCE;
@@ -98,7 +99,13 @@ pub enum WriteError {
     Source(&'static str),
     #[error("{0} is not finite in preset '{1}'")]
     NotFinite(&'static str, String),
+    #[error("{0} presets with TPS3D hue shaping, but one DCTL has room for {MAX_SPLINES}; untick some, or build two DCTLs")]
+    TooManySplines(usize),
 }
+
+/// Presets with a Hue Shaping spline one DCTL can hold: CUDA and OpenCL give a program
+/// 64 KB of constant memory; each spline takes 808 bytes, the shared points 1.5 KB.
+pub const MAX_SPLINES: usize = 72;
 
 /// Menu-safe name: ASCII letters, digits, space and `_-.+/&#` only (commas and braces
 /// would break `DEFINE_UI_PARAMS`).
@@ -451,15 +458,91 @@ fn add_hue_shape_functions(src: String, shapes: &[HueShape]) -> Result<String, W
     f.push_str(&head.replace("{RET}", "1.0f"));
     f.push_str("  return _exp2f(w*w*fs.z);\n}\n\n");
 
+    let splines: Vec<(usize, HueSpline)> = shapes.iter().enumerate().filter_map(|(k, s)| s.spline.map(|sp| (k, sp))).collect();
+    if splines.len() > MAX_SPLINES {
+        return Err(WriteError::TooManySplines(splines.len()));
+    }
+    if !splines.is_empty() {
+        f.push_str(&hue_spline_functions(&splines));
+    }
+
     let at = "/* Tone Tint (added by LUT Matrix)";
     let mut src = replace_once(&src, at, &format!("{f}{at}"), "tone tint functions")?;
+    let spline_call = if splines.is_empty() {
+        ""
+    } else {
+        "    int hsp = hue_spline_index(hs);\n    if (hsp >= 0) {\n      float3 hs_d = hue_spline(rgb, tsn, hsp, _hs_amt);\n      rgb = hue_spline_move(rgb, hs_d.x, hs_d.y);\n      hs_l = hs_l*_exp2f(hs_d.z);\n      tsn = hs_tsn*hs_l;\n    }\n"
+    };
     src = replace_once(
         &src,
         "  rgb = sdivf3f(rgb, tsn);\n",
-        "  rgb = sdivf3f(rgb, tsn);\n\n  // Hue Shaping (added by LUT Matrix)\n  if (hs >= 0) {\n    float hs_l = hue_shape_lum(rgb, tsn, hs, _hs_amt);\n    rgb = hue_shape(rgb, tsn, hs, _hs_amt);\n    tsn *= hs_l;\n  }\n",
+        &format!("  rgb = sdivf3f(rgb, tsn);\n\n  // Hue Shaping (added by LUT Matrix)\n  if (hs >= 0) {{\n    float hs_tsn = tsn;\n    float hs_l = hue_shape_lum(rgb, tsn, hs, _hs_amt);\n    rgb = hue_shape(rgb, tsn, hs, _hs_amt);\n    tsn = hs_tsn*hs_l;\n{spline_call}  }}\n"),
         "rgb ratios",
     )?;
     Ok(src)
+}
+
+/// Hue Shaping's TPS3D part (mirroring [`HueSpline::shift`]): the shared control points,
+/// each preset's weights packed two 15-bit steps to an int, and the evaluation. `splines`:
+/// (Hue Shaping table index, spline).
+fn hue_spline_functions(splines: &[(usize, HueSpline)]) -> String {
+    let n = HUE_SPLINE_N;
+    let wrap = |v: Vec<String>, per: usize| v.chunks(per).map(|c| format!("  {}", c.join(", "))).collect::<Vec<_>>().join(",\n");
+    let mut f = String::new();
+    f.push_str("/* Hue Shaping, TPS3D part (added by LUT Matrix): a thin-plate spline on the shaped ratios (opponent\n");
+    f.push_str("   plane and scene level) that moves chroma, hue and brightness; neutrals never move. HSP_C: control\n");
+    f.push_str("   points, shared. HSP_P: radius, shift per x, per y, and weight step (red-blue, green, level). HSP_W:\n");
+    f.push_str("   weights, two per int. */\n");
+    let c = HUE_SPLINE_CENTRES.iter().flatten().map(|v| lit(*v)).collect();
+    f.push_str(&format!("__CONSTANT__ float HSP_C[{}] = {{\n{}\n}};\n", 3 * n, wrap(c, 12)));
+    let p = splines
+        .iter()
+        .flat_map(|(_, s)| std::iter::once(s.radius).chain(s.affine[0]).chain(s.affine[1]).chain(s.step))
+        .map(lit)
+        .collect();
+    f.push_str(&format!("__CONSTANT__ float HSP_P[{}] = {{\n{}\n}};\n", 10 * splines.len(), wrap(p, 10)));
+    let bias = HUE_SPLINE_STEPS as i32 + 1;
+    let w = splines
+        .iter()
+        .flat_map(|(_, s)| {
+            let flat: Vec<i32> = s.w.iter().flatten().map(|v| *v as i32 + bias).collect();
+            flat.chunks(2).map(|c| (c[0] | (c[1] << 15)).to_string()).collect::<Vec<_>>()
+        })
+        .collect();
+    f.push_str(&format!("__CONSTANT__ int HSP_W[{}] = {{\n{}\n}};\n\n", 3 * n / 2 * splines.len(), wrap(w, 12)));
+    f.push_str("// Spline table of a Hue Shaping table (-1: none).\n__DEVICE__ int hue_spline_index(int hs) {\n");
+    for (i, (k, _)) in splines.iter().enumerate() {
+        f.push_str(&format!("  if (hs=={k}) return {i};\n"));
+    }
+    f.push_str("  return -1;\n}\n\n");
+    f.push_str("// Weight number i of the spline whose weights start at base.\n__DEVICE__ float hue_spline_w(int base, int i) {\n");
+    f.push_str(&format!("  int p = HSP_W[base + i/2];\n  int v = (i%2==0) ? (p & 32767) : (p >> 15);\n  return (float)(v - {bias});\n}}\n\n"));
+    f.push_str("// The shift (red-blue, green, log2 level).\n__DEVICE__ float3 hue_spline(float3 rgb, float tsn, int k, float amt) {\n");
+    f.push_str("  int o = 10*k;\n  int base = ");
+    f.push_str(&format!("{}*k;\n", 3 * n / 2));
+    f.push_str("  float x = (rgb.x - rgb.z)/HSP_P[o];\n  float y = (rgb.y - (rgb.x + rgb.z)/2.0f)/HSP_P[o];\n");
+    f.push_str(&format!(
+        "  float s = {}*_fminf(_fmaxf(_log2f(_fmaxf(tsn, 1e-10f)/{}), {}), {});\n",
+        lit(HUE_SPLINE_PER_STOP),
+        lit(HUE_SHAPE_MID),
+        lit(-HUE_SPLINE_STOPS),
+        lit(HUE_SPLINE_STOPS)
+    ));
+    f.push_str("  float fx = 0.0f;\n  float fy = 0.0f;\n  float fz = 0.0f;\n");
+    f.push_str(&format!("  for (int i = 0; i < {n}; i++) {{\n"));
+    f.push_str("    float cx = HSP_C[3*i];\n    float cy = HSP_C[3*i + 1];\n    float dx = x - cx;\n    float dy = y - cy;\n    float ds = s - HSP_C[3*i + 2];\n");
+    f.push_str(&format!("    float z = ds*ds + {};\n", lit(HUE_SPLINE_E2)));
+    f.push_str("    float p = _sqrtf(dx*dx + dy*dy + z) - _sqrtf(cx*cx + cy*cy + z);\n");
+    f.push_str("    fx += hue_spline_w(base, 3*i)*p;\n    fy += hue_spline_w(base, 3*i + 1)*p;\n    fz += hue_spline_w(base, 3*i + 2)*p;\n  }\n");
+    f.push_str("  float3 r;\n");
+    for (k, a) in ["x", "y", "z"].iter().enumerate() {
+        f.push_str(&format!("  r.{a} = (HSP_P[o + {}]*x + HSP_P[o + {}]*y + HSP_P[o + {}]*f{a})*amt;\n", 1 + k, 4 + k, 7 + k));
+    }
+    f.push_str("  return r;\n}\n\n");
+    f.push_str("// RGB ratios with the opponent coordinates moved, the mean kept.\n__DEVICE__ float3 hue_spline_move(float3 rgb, float du, float dv) {\n");
+    f.push_str("  float u = rgb.x - rgb.z + du;\n  float v = rgb.y - (rgb.x + rgb.z)/2.0f + dv;\n  float m = (rgb.x + rgb.y + rgb.z)/3.0f;\n");
+    f.push_str("  float g = m + 2.0f*v/3.0f;\n  float rb = 3.0f*m - g;\n  return make_float3((rb + u)/2.0f, g, (rb - u)/2.0f);\n}\n\n");
+    f
 }
 
 /// Append [`ADDED_DISPLAY_ENCODINGS`] to the Display Encoding Preset menu, each with a
@@ -567,6 +650,25 @@ mod tests {
         let branch = &d[b..b + d[b..].find("\n  }\n").unwrap()];
         assert!(branch.contains("tn_con = ") && branch.contains("tn_lcon_enable = ") && branch.contains("lg_scale = 0.73f;"), "{branch}");
         assert!(!branch.contains("rs_sa"), "tonescale fields only");
+    }
+
+    #[test]
+    fn writes_spline_tables_and_limits_their_number() {
+        let mut w = [[0.0; 3]; HUE_SPLINE_N];
+        w[0] = [0.5, -0.25, 0.1];
+        w[127] = [-0.5, 0.25, 0.1];
+        let sp = HueSpline::new(1.2, [[0.1, 0.0, 0.0], [0.0, 0.1, 0.0]], &w);
+        let with = |n: &str| LutMatchPreset { hue_shape: Some(HueShape { spline: Some(sp), ..HueShape::default() }), ..preset(n) };
+        let curves = LutMatchPreset { hue_shape: Some(HueShape::default()), ..preset("Curves") };
+        let d = lut_match_dctl(&[curves.clone(), with("Spline")], "").unwrap();
+        assert!(d.contains("__CONSTANT__ int HSP_W[192] = {"));
+        assert!(d.contains("  if (hs==1) return 0;\n  return -1;"), "the second Hue Shaping table has the first spline");
+        assert!(!lut_match_dctl(&[curves], "").unwrap().contains("HSP_"), "no tables without a spline");
+        let many: Vec<_> = (0..=MAX_SPLINES).map(|i| with(&format!("P{i}"))).collect();
+        assert!(lut_match_dctl(&many[..MAX_SPLINES], "").is_ok());
+        assert!(matches!(lut_match_dctl(&many, ""), Err(WriteError::TooManySplines(73))));
+        // Constant memory: shared points + per preset 10 floats and 192 ints, under 64 KB.
+        const { assert!(4 * (3 * HUE_SPLINE_N + MAX_SPLINES * (10 + 192)) < 61_000) };
     }
 
     #[test]

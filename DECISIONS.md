@@ -1006,3 +1006,47 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   was "Strict"), At most +20 %, At most +10 %, No more than the LUT (each with
   `hue_shape_noise` 1 and the cap). Balanced and Quieter act through Hue Shaping; the
   caps also without it.
+
+## D56 — TPS3D in Hue Shaping (user request 2026-12-22)
+- "The hue warping is not matching the LUT fully. Can we use TPS3D?" Measured on the print
+  LUT (LogC3 → P3-D65 gamma 2.6): with D52's curves the hue error left was 4.3° on average
+  and changed sign with exposure (e.g. LUT hues 60–90°: −8.5° at −1.5 stops, +1.2° at +2.5;
+  180–210°: +9.0° and −6.9°). Two exposure bands of hue curves can't hold that.
+- **Where:** after the curves, on the same RGB ratios and tonescale norm, not on the display
+  code (a spline there fits closer, 0.73 held-out in an early test, but belongs to one
+  tonescale and display encoding) and not on the camera input. Coordinates: opponent plane
+  over the preset's radius, and ¼·log2(tsn/0.18). Output: Δu, Δv, Δlog2 tsn. The value at
+  the same level's neutral is subtracted, so grays never move and tonescale, Tone Tint and
+  Creative White stay independent.
+- **Kernel** √(r² + 0.2²): the 3D thin-plate kernel r has a crease at every control point;
+  rounding its tip removes it (held-out 0.84 vs 0.88). r³ matched closer (0.63) but made
+  hundreds of folds. Bending energy weight 0.03 per training colour.
+- **Control points:** 128, the same for every preset (farthest-point sampling of an ARRI
+  camera's colours under the Standard look; `gen_hue_spline_centres`), so a preset is only
+  its weights. 48 / 80 / 128 points: 1.27 / 1.02 / 0.85 held-out. Weights are 15-bit steps
+  of a per-output scale, two to an int in the DCTL: 808 bytes a preset, so 72 presets fit
+  in the 64 KB of constant memory CUDA and OpenCL give a program; the writer refuses more
+  (`MAX_SPLINES`). About 256 square roots per pixel.
+- **Fit** (`hue_spline.rs`): everything else fixed. Gauss–Newton (the shift is linear in the
+  unknowns) on 36 hues × 10–95 % of the camera limit × −6…+7 stops inside the LUT's range.
+  With training to +4 stops only, reds and magentas above it stayed pink instead of going
+  to white. One-sided penalties on points found by scanning, up to 12 rounds:
+  folds of the whole OpenDRT at full and half amount; folds of the spline's own map
+  (volume change ≥ 0.15 of the identity's, also 15 % beyond the camera gamut), which holds
+  whatever tonescale follows; second differences over the 33³ cube above 0.8× the stock
+  looks' (without this limit transitions were 2.3× sharper than stock; with it the match
+  cost was 0.01); luminance falling between ⅛ stops; noise as D53, D55.
+- **Acceptance:** the quantised spline is checked in the real pipeline (folds at full and
+  half amount, own map at every quarter, sharpness ≤ stock + 10 %, reversals, noise cap)
+  at 100, 85, 70, 50 and 30 % strength; the first that makes nothing worse is kept, else
+  none, with a note.
+- Unlike D52's curves this is a check, not a proof: the bounds of a spline with 128 points
+  that would rule folds out by formula would leave it nothing to do. The scans cover
+  117,000 colours of the whole OpenDRT and 78,000 states of the spline's own map.
+- **Print LUT**, all with 0 folds and 0 reversals (mean ΔE2000 / brightness noise 95th
+  percentile / worst): Balanced 0.78 / 1.10× / 1.33× (1.57 / 1.17× / 1.52× without TPS3D);
+  Quieter 0.87 / 1.07× / 1.24×; cap 1.2: 0.92 / 1.05× / 1.12×; 1.1: 1.08 / 1.04× / 1.09×;
+  1.0: 1.52 / 0.98× / 1.00×. Held-out colours −3.5…+6.5 stops: 1.24 vs 2.80, hue error
+  2.2° vs 5.8°. Sharpest transition 0.160 (stock 0.150, the LUT itself 0.41). With each of
+  the 13 stock tonescales on the fitted look: no more folds than without the spline.
+- Parity: the DCTL is identical to the port (3250 cases, one preset with a random spline).

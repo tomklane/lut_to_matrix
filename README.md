@@ -240,6 +240,14 @@ by smooth curves around the hue circle, faded out towards neutral, for shadows a
 highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
 hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
 Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
+**TPS3D** (on by default, `--no-tps` to skip) is Hue Shaping's second pass: a thin-plate
+spline that follows hue warping changing with exposure and saturation, which curves around
+the hue circle can't. Grays never move. The fit holds it back wherever it would fold
+colours (with any tonescale), make an edge sharper than the stock looks have, darken a
+colour as exposure rises, or add noise; the result is checked again, and weakened or left
+out if anything got worse. It shares the DCTL's Hue Shaping menu and amount slider.
+One DCTL holds up to 72 presets with TPS3D.
+
 The **Noise** setting compares how much camera noise the fit and the LUT each give every
 low-chroma colour (3,000 colours, −6 to +2 stops), and the report shows the result:
 - *Off*: closest match.
@@ -247,7 +255,7 @@ low-chroma colour (3,000 colours, −6 to +2 stops), and the report shows the re
   about the LUT's, or a little under (`--hue-shape-noise 1` / `2`).
 - *At most +20%*, *At most +10%*, *No more than the LUT*: no colour gets more brightness
   noise than that, against the LUT (`--noise-cap 1.2` / `1.1` / `1.0`). These cost match
-  (on a print LUT: mean ΔE2000 1.80 / 2.17 / 3.08 against 1.57) and fits take minutes;
+  (on a print LUT: mean ΔE2000 0.92 / 1.08 / 1.52 against 0.78) and fits take minutes;
   they work with Hue Shaping off too.
 
 Presets are named as the batch names a full LUT (your stock names, e.g.

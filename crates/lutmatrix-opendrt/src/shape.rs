@@ -27,6 +27,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::spline::{move_ratios, HueSpline};
+
 /// Fourier order.
 pub const HUE_SHAPE_K: usize = 3;
 /// Coefficients per band: a0, then (a_k, b_k) for k = 1…K.
@@ -45,11 +47,14 @@ pub const HUE_SHAPE_MID: f32 = 0.18;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HueShape {
     pub c: [[[f32; 3]; HUE_SHAPE_NC]; 2],
+    /// The TPS3D part, applied after the Fourier curves (None: curves only; D56).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline: Option<HueSpline>,
 }
 
 impl Default for HueShape {
     fn default() -> Self {
-        HueShape { c: [[[0.0; 3]; HUE_SHAPE_NC]; 2] }
+        HueShape { c: [[[0.0; 3]; HUE_SHAPE_NC]; 2], spline: None }
     }
 }
 
@@ -93,7 +98,7 @@ impl HueShape {
         b
     }
 
-    /// Every coefficient, band by band, coefficient by coefficient, (S, H, L).
+    /// Every Fourier coefficient, band by band, coefficient by coefficient, (S, H, L).
     pub fn to_vec(&self) -> Vec<f32> {
         self.c.iter().flatten().flatten().copied().collect()
     }
@@ -106,15 +111,28 @@ impl HueShape {
         s
     }
 
-    /// Every coefficient inside its bounds (and finite).
+    /// Every coefficient inside its bounds (and finite), and a valid spline.
     pub fn in_bounds(&self) -> bool {
-        self.to_vec().iter().zip(Self::bounds()).all(|(v, (lo, hi))| v.is_finite() && *v >= lo - 1e-6 && *v <= hi + 1e-6)
+        self.spline.is_none_or(|s| s.is_valid())
+            && self.to_vec().iter().zip(Self::bounds()).all(|(v, (lo, hi))| v.is_finite() && *v >= lo - 1e-6 && *v <= hi + 1e-6)
     }
 
     /// The shaping of RGB ratios `r` at norm `tsn` with amount `amt`: (new ratios, factor
     /// on the norm). Mirrored operation for operation by `hue_shape` / `hue_shape_lum` in
     /// the written DCTL.
     pub fn apply(&self, r: [f32; 3], tsn: f32, amt: f32) -> ([f32; 3], f32) {
+        let (r, l) = self.curves(r, tsn, amt);
+        match &self.spline {
+            Some(s) => {
+                let d = s.shift(r, tsn * l, amt);
+                (move_ratios(r, d[0], d[1]), l * d[2].exp2())
+            }
+            None => (r, l),
+        }
+    }
+
+    /// The Fourier curves alone.
+    pub fn curves(&self, r: [f32; 3], tsn: f32, amt: f32) -> ([f32; 3], f32) {
         let u = r[0] - r[2];
         let v = r[1] - (r[0] + r[2]) / 2.0;
         let c2 = u * u + v * v;

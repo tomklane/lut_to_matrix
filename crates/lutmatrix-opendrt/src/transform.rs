@@ -552,6 +552,37 @@ impl OpenDrt {
     }
 
     fn run(&self, input: [f32; 3], key: &mut f32) -> [f32; 3] {
+        let (mut rgb, mut tsn) = self.to_ratios(input);
+
+        // Hue Shaping (added; not in stock OpenDRT, D52, D56).
+        if let Some(hs) = self.cfg.hue_shape.as_ref() {
+            let (r, l) = hs.apply([rgb.x, rgb.y, rgb.z], tsn, self.cfg.hue_shape_amount);
+            rgb = f3(r[0], r[1], r[2]);
+            tsn *= l;
+        }
+        self.render(rgb, tsn, key)
+    }
+
+    /// The RGB ratios and tonescale norm after Hue Shaping's Fourier curves, where its
+    /// spline works (for fitting the spline: [`OpenDrt::from_ratios`] does the rest).
+    pub fn ratios(&self, input: [f32; 3]) -> ([f32; 3], f32) {
+        let (rgb, tsn) = self.to_ratios(input);
+        let r = [rgb.x, rgb.y, rgb.z];
+        match self.cfg.hue_shape.as_ref() {
+            Some(hs) => {
+                let (r, l) = hs.curves(r, tsn, self.cfg.hue_shape_amount);
+                (r, tsn * l)
+            }
+            None => (r, tsn),
+        }
+    }
+
+    /// The display code of RGB ratios `r` at norm `tsn` (everything after Hue Shaping).
+    pub fn from_ratios(&self, r: [f32; 3], tsn: f32) -> [f32; 3] {
+        self.render(f3(r[0], r[1], r[2]), tsn, &mut 0.0)
+    }
+
+    fn to_ratios(&self, input: [f32; 3]) -> (F3, f32) {
         let p = &self.p;
         let cfg = &self.cfg;
         let mut rgb = f3(input[0], input[1], input[2]);
@@ -565,23 +596,21 @@ impl OpenDrt {
 
         // "Rendering Space: "Desaturate" to control scale of the color volume in the rgb ratios."
         let rs_w = f3(p.rs_rw, 1.0 - p.rs_rw - p.rs_bw, p.rs_bw);
-        let mut sat_l = rgb.x * rs_w.x + rgb.y * rs_w.y + rgb.z * rs_w.z;
+        let sat_l = rgb.x * rs_w.x + rgb.y * rs_w.y + rgb.z * rs_w.z;
         rgb = f3(sat_l * p.rs_sa, sat_l * p.rs_sa, sat_l * p.rs_sa) + rgb * (1.0 - p.rs_sa);
 
         // "Offset"
         rgb += p.tn_off;
 
         // "Tonescale Norm"
-        let mut tsn = hypotf3(rgb) / SQRT3;
+        let tsn = hypotf3(rgb) / SQRT3;
         // "RGB Ratios"
-        rgb = rgb.map(|v| sdivf(v, tsn));
+        (rgb.map(|v| sdivf(v, tsn)), tsn)
+    }
 
-        // Hue Shaping (added; not in stock OpenDRT, D52).
-        if let Some(hs) = cfg.hue_shape.as_ref() {
-            let (r, l) = hs.apply([rgb.x, rgb.y, rgb.z], tsn, cfg.hue_shape_amount);
-            rgb = f3(r[0], r[1], r[2]);
-            tsn *= l;
-        }
+    fn render(&self, mut rgb: F3, mut tsn: f32, key: &mut f32) -> [f32; 3] {
+        let p = &self.p;
+        let cfg = &self.cfg;
 
         let opp = opponent(rgb);
         let mut ach_d = hypotf2(opp.0, opp.1) / 2.0;
@@ -702,7 +731,8 @@ impl OpenDrt {
         rgb = rgb * ptf + 1.0 - ptf;
 
         // "Inverse Rendering Space"
-        sat_l = rgb.x * rs_w.x + rgb.y * rs_w.y + rgb.z * rs_w.z;
+        let rs_w = f3(p.rs_rw, 1.0 - p.rs_rw - p.rs_bw, p.rs_bw);
+        let sat_l = rgb.x * rs_w.x + rgb.y * rs_w.y + rgb.z * rs_w.z;
         rgb = f3(sat_l * p.rs_sa - rgb.x, sat_l * p.rs_sa - rgb.y, sat_l * p.rs_sa - rgb.z) / (p.rs_sa - 1.0);
 
         // "Convert to final display gamut and set whitepoint"

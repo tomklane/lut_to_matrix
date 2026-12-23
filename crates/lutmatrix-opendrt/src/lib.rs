@@ -21,6 +21,8 @@
 
 mod params;
 pub mod shape;
+pub mod spline;
+mod spline_centres;
 pub mod tables;
 mod transform;
 pub mod writer;
@@ -30,6 +32,7 @@ pub use params::{
     ToneTint, TONE_TINT_LO, TONE_TINT_POINTS,
 };
 pub use shape::HueShape;
+pub use spline::HueSpline;
 pub use transform::OpenDrt;
 
 /// A 3×3 matrix, row-major, as the DCTL's `float3x3`.
