@@ -143,6 +143,27 @@
     ...(m?.config.hue_shape?.spline ? ["TPS3D"] : []),
   ]);
 
+  // Noise result: the fit's noise against the LUT's.
+  type NoiseView = "brightness" | "colour";
+  let noiseView = $state<NoiseView>("brightness");
+  const noiseStops = $derived(
+    (m?.noise?.by_stop ?? []).map((p) =>
+      noiseView === "brightness"
+        ? { stops: p.stops, mid: p.brightness_median, max: p.brightness_max }
+        : { stops: p.stops, mid: p.colour_median, max: p.colour_max },
+    ),
+  );
+  // One scale for both views, with room above ×1.
+  const noiseScale = $derived(1.08 * Math.max(1.4, ...(m?.noise?.by_stop ?? []).flatMap((p) => [p.brightness_max, p.colour_max])));
+  const noiseNums = $derived.by(() => {
+    const n = m?.noise;
+    if (!n) return null;
+    return noiseView === "brightness"
+      ? { mid: n.brightness_median, p95: n.brightness_p95, max: n.brightness_max }
+      : { mid: n.colour_median, p95: n.colour_p95, max: n.colour_max };
+  });
+  const signed = (v: number) => `${v >= 0 ? "+" : "−"}${Math.abs(v)}`;
+
   const bars = $derived(
     m
       ? [
@@ -341,6 +362,51 @@
           </div>
         {/if}
 
+        {#if m.noise && noiseNums}
+          <div class="group-title">Noise — compared with the LUT</div>
+          <div class="card gray">
+            <div class="gray-head">
+              <span class="muted">×1 is as noisy as the LUT; lower is quieter</span>
+              <Segmented
+                bind:value={noiseView}
+                label="Noise view"
+                options={[
+                  { value: "brightness", label: "Brightness" },
+                  { value: "colour", label: "Colour" },
+                ]}
+              />
+            </div>
+            <div class="stats num">
+              {#if noiseNums.mid != null}<div><b>×{fmt(noiseNums.mid, 2)}</b><span class="sub muted">typical colour</span></div>{/if}
+              <div><b>×{fmt(noiseNums.p95, 2)}</b><span class="sub muted">95% of colours are below this</span></div>
+              <div>
+                <b class:over={noiseNums.max > 1.3}>×{fmt(noiseNums.max, 2)}</b>
+                <span class="sub muted">
+                  noisiest colour{#if noiseView === "brightness" && m.noise.worst}:
+                    <span class="sw" style="background:lab({m.noise.worst.lab[0]}% {m.noise.worst.lab[1]} {m.noise.worst.lab[2]})"></span>
+                    {m.noise.worst.colour}, {signed(m.noise.worst.stops)} stops{/if}
+                </span>
+              </div>
+            </div>
+            {#if noiseStops.length}
+              <div class="strip tall" role="img" aria-label="Noise against the LUT by exposure">
+                <div class="jnd" style="bottom:{100 / noiseScale}%" title="×1: as noisy as the LUT"></div>
+                {#each noiseStops as p (p.stops)}
+                  <div class="col nz" title="{signed(p.stops)} stops · typical ×{fmt(p.mid, 2)} · noisiest ×{fmt(p.max, 2)}">
+                    <div class="g" style="height:{(100 * p.mid) / noiseScale}%"></div>
+                    <div class="tick" class:over={p.max > 1.3} style="bottom:{(100 * p.max) / noiseScale}%"></div>
+                  </div>
+                {/each}
+              </div>
+              <div class="axis num faint">{#each noiseStops as p (p.stops)}<span>{signed(p.stops)}</span>{/each}</div>
+              <div class="sub muted">
+                By exposure, in stops from middle gray. Bars: typical colour; marks: noisiest colour; dashed line: the LUT.
+                {#if m.noise.stock_brightness}Stock OpenDRT's brightness noise: ×{fmt(m.noise.stock_brightness[0], 2)} for 95% of colours, ×{fmt(m.noise.stock_brightness[1], 2)} at worst.{/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         <div class="group-title">Safety checks</div>
         <div class="group">
           <div class="row" class:bad={!m.safety.finite_in_range}>
@@ -368,10 +434,8 @@
             <div class="row" class:bad={!quiet}>
               <Icon name={quiet ? "check" : "warn"} />
               <div class="label">
-                No noisier than the LUT
-                <div class="sub num">
-                  brightness noise ×{fmt(m.noise.brightness_p95, 2)}, colour ×{fmt(m.noise.colour_p95, 2)} of the LUT's on low-chroma colours (95th percentile)
-                </div>
+                Noise stays close to the LUT's
+                <div class="sub num">95% of colours below ×{fmt(m.noise.brightness_p95, 2)} the LUT's brightness noise (limit ×1.30)</div>
               </div>
             </div>
           {/if}
@@ -507,6 +571,50 @@
     width: 100%;
     min-height: 2px;
     border-radius: 3px 3px 0 0;
+  }
+  .stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 32px;
+    margin-bottom: 8px;
+  }
+  .stats > div {
+    display: flex;
+    flex-direction: column;
+  }
+  .stats b {
+    font-size: 17px;
+  }
+  .stats .over {
+    color: var(--amber);
+  }
+  .sw {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    vertical-align: -1px;
+    border: 1px solid var(--label-3);
+  }
+  .strip.tall {
+    height: 92px;
+  }
+  .strip .nz {
+    position: relative;
+  }
+  .strip .nz .g {
+    background: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  .tick {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--label-2);
+  }
+  .tick.over {
+    background: var(--amber);
   }
   .jnd {
     position: absolute;

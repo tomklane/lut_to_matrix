@@ -253,7 +253,9 @@
             {#if p.error}
               <div><span class="faint">{p.stock_error != null ? fmt(p.stock_error) + " →" : ""}</span> <b>{fmt(p.error[1])}</b> <span class="faint">{p.error[0]}</span></div>
             {/if}
-            <div class="sub">grey {fmt(p.grey_nits)} nits</div>
+            <div class="sub" title={p.noise ? `Brightness noise against the LUT's: 95% of colours below ×${fmt(p.noise[0], 2)}, noisiest ×${fmt(p.noise[1], 2)}` : ""}>
+              {p.noise ? `noise ×${fmt(p.noise[0], 2)} · ` : ""}grey {fmt(p.grey_nits)} nits
+            </div>
           </div>
           {#if p.notes.length}<span class="flag" title={p.notes.join("\n")}><Icon name="info" /></span>{/if}
           <div class="rowactions" class:hidden={selecting}>

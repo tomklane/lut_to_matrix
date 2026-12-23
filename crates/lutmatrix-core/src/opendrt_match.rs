@@ -283,7 +283,7 @@ pub struct OpenDrtMatch {
 /// How noisy the fitted OpenDRT renders camera noise compared with the LUT (D53): the
 /// ratio of the CIELAB response to the same camera noise, over 72 hues × 0–50 % chroma ×
 /// −6…+2 stops. Below 1: quieter than the LUT.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NoiseReport {
     /// Brightness (L*) noise ratio: 95th percentile and largest.
     pub brightness_p95: f64,
@@ -291,6 +291,84 @@ pub struct NoiseReport {
     /// Colour (a*, b*) noise ratio: 95th percentile and largest.
     pub colour_p95: f64,
     pub colour_max: f64,
+    /// Medians (0.20; None in older reports, as everything below).
+    #[serde(default)]
+    pub brightness_median: Option<f64>,
+    #[serde(default)]
+    pub colour_median: Option<f64>,
+    /// The colour with the largest brightness noise ratio.
+    #[serde(default)]
+    pub worst: Option<NoiseSpot>,
+    /// The ratios at each exposure, darkest first.
+    #[serde(default)]
+    pub by_stop: Vec<NoiseStop>,
+    /// Stock OpenDRT's brightness noise against the LUT's: 95th percentile and largest.
+    #[serde(default)]
+    pub stock_brightness: Option<(f64, f64)>,
+}
+
+/// Where a noise ratio occurs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoiseSpot {
+    /// Stops from middle gray.
+    pub stops: f64,
+    /// Hue name and CIELAB of the colour as the LUT shows it.
+    pub colour: String,
+    pub lab: [f64; 3],
+}
+
+/// Noise ratios at one exposure: median and largest over its colours.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NoiseStop {
+    pub stops: f64,
+    pub brightness_median: f64,
+    pub brightness_max: f64,
+    pub colour_median: f64,
+    pub colour_max: f64,
+}
+
+/// Median, 95th percentile and largest of the finite values.
+fn spread(v: impl Iterator<Item = f64>) -> Option<(f64, f64, f64)> {
+    let mut v: Vec<f64> = v.filter(|x| x.is_finite()).collect();
+    v.sort_by(|a, b| a.total_cmp(b));
+    let at = |q: f64| v.get(((v.len().max(1) - 1) as f64 * q) as usize).copied();
+    Some((at(0.5)?, at(0.95)?, at(1.0)?))
+}
+
+/// The noise report from each grid colour's (stops, CIELAB through the LUT, fit's ratios,
+/// stock OpenDRT's brightness ratio); ratios are (brightness, colour).
+fn noise_report(p: &[(f64, Vec3, (f64, f64), f64)]) -> Option<NoiseReport> {
+    let (bm, bp, bx) = spread(p.iter().map(|p| p.2 .0))?;
+    let (cm, cp, cx) = spread(p.iter().map(|p| p.2 .1))?;
+    let worst = p.iter().filter(|p| p.2 .0.is_finite()).max_by(|a, b| a.2 .0.total_cmp(&b.2 .0)).map(|(stops, lab, ..)| {
+        let c = lab.y.hypot(lab.z);
+        let hue = lab.z.atan2(lab.y).to_degrees().rem_euclid(360.0);
+        let colour = if c < 2.0 { "gray" } else { crate::analysis::hue_name(hue) };
+        NoiseSpot { stops: *stops, colour: colour.into(), lab: (*lab).into() }
+    });
+    let mut stops: Vec<f64> = p.iter().map(|p| p.0).collect();
+    stops.sort_by(|a, b| a.total_cmp(b));
+    stops.dedup();
+    let by_stop = stops
+        .into_iter()
+        .filter_map(|s| {
+            let at = || p.iter().filter(move |p| p.0 == s);
+            let (b, _, bx) = spread(at().map(|p| p.2 .0))?;
+            let (c, _, cx) = spread(at().map(|p| p.2 .1))?;
+            Some(NoiseStop { stops: s, brightness_median: b, brightness_max: bx, colour_median: c, colour_max: cx })
+        })
+        .collect();
+    Some(NoiseReport {
+        brightness_p95: bp,
+        brightness_max: bx,
+        colour_p95: cp,
+        colour_max: cx,
+        brightness_median: Some(bm),
+        colour_median: Some(cm),
+        worst,
+        by_stop,
+        stock_brightness: spread(p.iter().map(|p| p.3)).map(|(_, a, b)| (a, b)),
+    })
 }
 
 /// Camera noise for the noise checks (D53), one sigma per channel in camera-linear light:
@@ -1163,7 +1241,8 @@ pub fn match_opendrt(
     }
 
     let (l, t, c) = start.1;
-    let stock = prob.score(&preset_config(&base, 0, 11, 2, 10.0));
+    let stock_cfg = preset_config(&base, 0, 11, 2, 10.0);
+    let stock = prob.score(&stock_cfg);
     let best_preset = prob.score(&tinted(preset_config(&base, l, t, c, grey0)));
     let fitted = prob.score(&cfg);
     let drt = OpenDrt::new(&cfg);
@@ -1178,21 +1257,19 @@ pub fn match_opendrt(
         .collect();
     // Noise report: every fit, on the cap's grid (finer than the limit's).
     let noise = {
-        let d = OpenDrt::new(&cfg);
-        let ratios: Vec<(f64, f64)> = (0..grid_pts.len()).map(|i| grid_ratio(&d, i)).collect();
-        let q = |mut v: Vec<f64>| -> (f64, f64) {
-            v.retain(|x| x.is_finite());
-            v.sort_by(|a, b| a.total_cmp(b));
-            if v.is_empty() {
-                return (f64::NAN, f64::NAN);
-            }
-            (v[((v.len() - 1) as f64 * 0.95) as usize], v[v.len() - 1])
-        };
-        let (bp, bm) = q(ratios.iter().map(|r| r.0).collect());
-        let (cp, cm) = q(ratios.iter().map(|r| r.1).collect());
-        (bp.is_finite() && cp.is_finite()).then_some(NoiseReport { brightness_p95: bp, brightness_max: bm, colour_p95: cp, colour_max: cm })
+        let (d, st) = (OpenDrt::new(&cfg), OpenDrt::new(&stock_cfg));
+        let pts: Vec<(f64, Vec3, (f64, f64), f64)> = grid_pts
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                // Whole stops by construction: the grid's colours sit at 0.18·2ˢ luminance.
+                let stops = ((cam_to_xyz * *c).y / 0.18).log2().round() + 0.0;
+                (stops, lut_lab(c), grid_ratio(&d, i), grid_ratio(&st, i).0)
+            })
+            .collect();
+        noise_report(&pts)
     };
-    if let (Some(t), Some(n)) = (cap, noise) {
+    if let (Some(t), Some(n)) = (cap, &noise) {
         if n.brightness_max > t * 1.01 {
             notes.push(format!(
                 "brightness noise could not be held under {t:.2}× the LUT's everywhere: worst {:.2}× (95th percentile {:.2}×)",
@@ -1200,7 +1277,7 @@ pub fn match_opendrt(
             ));
         }
     }
-    if let Some(n) = noise.filter(|n| n.brightness_p95 > 1.3) {
+    if let Some(n) = noise.as_ref().filter(|n| n.brightness_p95 > 1.3) {
         notes.push(format!(
             "brightness noise up to {:.2}× the LUT's on low-chroma colours (95th percentile){}",
             n.brightness_p95,
@@ -1431,6 +1508,8 @@ mod tests {
         // The same transform renders noise as the "LUT" does.
         let n = m.noise.expect("noise report");
         assert!((0.9..1.1).contains(&n.brightness_p95) && (0.9..1.1).contains(&n.colour_p95), "{n:?}");
+        assert_eq!(n.by_stop.iter().map(|s| s.stops).collect::<Vec<_>>(), (-6..=2).map(f64::from).collect::<Vec<_>>());
+        assert!(n.stock_brightness.is_some());
     }
 
     /// The same preset with a display tint that grows with level (a film-print-like
@@ -1626,7 +1705,8 @@ mod tests {
         assert!(b.safety.ok(), "{:?}", b.safety);
         // A cap the fit can reach is held.
         let c = match_opendrt(&lut, None, input, rec709(), &MatchSettings { noise_cap: Some(1.25), ..free.clone() }).unwrap();
-        assert!(c.noise.unwrap().brightness_max <= 1.25 * 1.01, "{:?}", c.noise);
+        let n = c.noise.unwrap();
+        assert!(n.brightness_max <= 1.25 * 1.01, "{n:?}");
     }
 
     /// A "LUT" whose hues turn one way in the shadows and the other in the highlights, by
@@ -1709,5 +1789,25 @@ mod tests {
         for amt in [0.0, 0.3, 0.6] {
             assert_eq!(fold_scan(&Config { hue_shape_amount: amt, ..m.config }, &grid, 0.0, 0).len(), 0, "amount {amt}");
         }
+    }
+
+    /// The noise report finds the noisiest colour and its exposure, skips undefined ratios,
+    /// and still reads reports written before it had them.
+    #[test]
+    fn noise_report_summarises() {
+        let gray = Vec3::new(50.0, 0.0, 0.0);
+        let mut p: Vec<_> = (0..100).map(|i| (if i < 50 { -1.0 } else { 0.0 }, gray, (1.0, 0.9), 2.0)).collect();
+        p[60] = (0.0, Vec3::new(40.0, 50.0, 30.0), (1.4, 1.2), 2.5);
+        p[3].2 = (f64::NAN, f64::NAN);
+        let n = noise_report(&p).unwrap();
+        assert_eq!((n.brightness_median, n.brightness_p95, n.brightness_max, n.colour_max), (Some(1.0), 1.0, 1.4, 1.2));
+        let w = n.worst.clone().unwrap();
+        assert_eq!((w.stops, w.colour.as_str(), w.lab), (0.0, crate::analysis::hue_name(30.96), [40.0, 50.0, 30.0]));
+        assert_eq!(n.by_stop.iter().map(|s| (s.stops, s.brightness_max)).collect::<Vec<_>>(), [(-1.0, 1.0), (0.0, 1.4)]);
+        assert_eq!(n.stock_brightness, Some((2.0, 2.5)));
+        assert_eq!(serde_json::from_str::<NoiseReport>(&serde_json::to_string(&n).unwrap()).unwrap(), n);
+        let old: NoiseReport = serde_json::from_str(r#"{"brightness_p95":1.1,"brightness_max":1.3,"colour_p95":1.0,"colour_max":1.1}"#).unwrap();
+        assert!(old.by_stop.is_empty() && old.worst.is_none() && old.brightness_max == 1.3);
+        assert!(noise_report(&[]).is_none());
     }
 }

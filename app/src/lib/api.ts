@@ -301,10 +301,25 @@ export interface OpenDrtMatch {
     folds?: number;
     stock_folds?: number;
   };
-  /** The fit's noise against the LUT's on low-chroma colours (absent in older reports). */
-  noise?: { brightness_p95: number; brightness_max: number; colour_p95: number; colour_max: number } | null;
+  /** The fit's noise against the LUT's (absent in older reports). */
+  noise?: NoiseReport | null;
   notes: string[];
   seconds: number;
+}
+/** The same camera noise through the fit, times the LUT's: 1 = as noisy, below = quieter.
+ * Everything after `colour_max` is absent in reports from before 0.20. */
+export interface NoiseReport {
+  brightness_p95: number;
+  brightness_max: number;
+  colour_p95: number;
+  colour_max: number;
+  brightness_median?: number | null;
+  colour_median?: number | null;
+  /** The colour with the largest brightness noise, as the LUT shows it. */
+  worst?: { stops: number; colour: string; lab: [number, number, number] } | null;
+  by_stop?: { stops: number; brightness_median: number; brightness_max: number; colour_median: number; colour_max: number }[];
+  /** Stock OpenDRT's brightness noise: 95th percentile and worst. */
+  stock_brightness?: [number, number] | null;
 }
 export interface PresetRow {
   name: string;
@@ -313,6 +328,8 @@ export interface PresetRow {
   grey_nits: number;
   error: [string, number] | null;
   stock_error: number | null;
+  /** Brightness noise against the LUT's: 95th percentile and worst. */
+  noise: [number, number] | null;
   notes: string[];
 }
 export interface PresetList {
@@ -378,6 +395,7 @@ export interface PairSummary {
   grey_nits: number | null;
   start: string | null;
   safety_ok: boolean | null;
+  noise: NoiseReport | null;
   notes: string[];
 }
 export interface BatchView {
