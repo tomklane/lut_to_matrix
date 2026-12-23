@@ -1126,3 +1126,15 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - So release only code that went through a pull request or a push to main with CI green.
 - Not chosen: skipping the repeat; paid larger runners (need an organization on a paid plan,
   and aren't faster for certain); a self-hosted runner (unsafe on a public repository).
+
+## D60 — The fold guard tries three routes (2026-12-23)
+- Found by the first test run on an Intel Mac (D59): on the guard's test LUT the fold-free fit
+  had mean ΔE2000 0.74 instead of 0.25. Not an Intel fault: nudging that LUT by up to 3·10⁻⁵
+  gave 0.21–0.62 on Linux too (34 runs, mean 0.34, two near 0.6). Always 0 folds.
+- Cause: the refit's penalties switch on and off point by point, so where Levenberg–Marquardt
+  stops depends on rounding. Film layers (D57), fitted afterwards, don't win it back.
+- Now, when the guard had to act, it refits twice more with the same penalty points: from its
+  result with a finer derivative step, and from the unguarded fit. The best by folds, then
+  noise over the cap, then error is kept, so it can't get worse. Same LUTs: 0.16–0.28 (19 runs,
+  the two worst cases 0.16 and 0.22).
+- Only fits that fold (or exceed a noise cap) take longer, up to about twice the guard's time.

@@ -1061,6 +1061,28 @@ pub fn match_opendrt(
         // Folds counted only with the fold guard on; noise excess only with a cap.
         let count_folds = |c: &Config| if settings.fold_guard { fold_scan(c, &fold_grid_pts, 0.0, p.threads).len() } else { 0 };
         let excess = |c: &Config| cap.map_or(0.0, |t| (cap_scan(c, t).1 - t).max(0.0));
+        // One refit from `c0` with penalties at the fold points `set` and noise points `nset`.
+        type Points = std::collections::BTreeSet<usize>;
+        let refit = |c0: Config, set: &Points, nset: &Points, weight: f64, nweight: f64, step: f64| -> Config {
+            let pts: Vec<[f32; 3]> = set.iter().map(|&i| fold_grid_pts[i]).collect();
+            let npts: Vec<usize> = nset.iter().copied().collect();
+            let resid = |u: &[f64]| -> Vec<f64> {
+                let c = tinted(vars.apply(&c0, u));
+                let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+                noise_resid(&c, &mut r);
+                let d = OpenDrt::new(&c);
+                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
+                if let Some(t) = cap {
+                    r.extend(npts.iter().map(|&i| {
+                        let b = grid_ratio(&d, i).0;
+                        if b.is_finite() { nweight * (b - (t - NOISE_CAP_MARGIN)).max(0.0) } else { 0.0 }
+                    }));
+                }
+                r
+            };
+            let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), p.threads, step);
+            tinted(vars.apply(&c0, &u))
+        };
         // The result with the fewest folds (then the least noise above the cap, then the
         // lowest error) so far.
         let mut best: Option<(usize, f64, f64, Config)> = None;
@@ -1096,30 +1118,26 @@ pub fn match_opendrt(
                     }
                 }
             }
-            let pts: Vec<[f32; 3]> = set.iter().map(|&i| fold_grid_pts[i]).collect();
-            let npts: Vec<usize> = nset.iter().copied().collect();
-            let c0 = cfg;
-            let resid = |u: &[f64]| -> Vec<f64> {
-                let c = tinted(vars.apply(&c0, u));
-                let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
-                noise_resid(&c, &mut r);
-                let d = OpenDrt::new(&c);
-                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
-                if let Some(t) = cap {
-                    r.extend(npts.iter().map(|&i| {
-                        let b = grid_ratio(&d, i).0;
-                        if b.is_finite() { nweight * (b - (t - NOISE_CAP_MARGIN)).max(0.0) } else { 0.0 }
-                    }));
-                }
-                r
-            };
-            let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), p.threads, 1e-2);
-            cfg = tinted(vars.apply(&c0, &u));
+            cfg = refit(cfg, &set, &nset, weight, nweight, 1e-2);
         }
         let (folds, ex, err) = (count_folds(&cfg), excess(&cfg), p.weighted(&cfg));
         match best {
             Some(b) if (b.0, b.1, b.2) < (folds, ex, err) => b.3,
-            _ => cfg,
+            _ if set.is_empty() => cfg,
+            _ => {
+                // The refit's path depends on rounding, and about one in twenty stops well
+                // short of the closest clean fit (D60). Two more routes with the same
+                // points: a finer step from here, and once more from the start.
+                let mut best = (folds, ex, err, cfg);
+                for (from, step) in [(cfg, 3e-3), (cfg0, 5e-3)] {
+                    let c = refit(from, &set, &nset, FOLD_WEIGHT, NOISE_CAP_WEIGHT, step);
+                    let k = (count_folds(&c), excess(&c), p.weighted(&c));
+                    if k < (best.0, best.1, best.2) {
+                        best = (k.0, k.1, k.2, c);
+                    }
+                }
+                best.3
+            }
         }
     };
 
