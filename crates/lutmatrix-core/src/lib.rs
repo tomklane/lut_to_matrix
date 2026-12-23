@@ -13,6 +13,7 @@ pub mod difference;
 pub mod film;
 pub mod fit;
 pub mod gray_axis;
+mod hue_layers;
 mod hue_spline;
 pub mod lut;
 pub mod math;

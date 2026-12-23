@@ -46,7 +46,7 @@ const OWN_MARGIN: f64 = 0.15;
 /// Step of the numeric derivatives with respect to the shift.
 const H: f64 = 4e-3;
 
-type V3 = [f64; 3];
+pub(crate) type V3 = [f64; 3];
 
 pub(crate) struct SplineFit<'a> {
     pub cfg: Config,
@@ -79,6 +79,30 @@ pub(crate) fn training(input: &InputSpace, ring_space: &InputSpace, output: &Out
     };
     let ring = |s: i32| hue_ring(&st, ring_space, output, 0.18 * 2f64.powi(s));
     (-6..=7).flat_map(ring).map(|(_, x)| to_cam * x).filter(|c| c.min() >= -1e-9).collect()
+}
+
+/// A near-uniform colour space for the residuals: CIELAB, or ICtCp scaled to ΔE ITP.
+pub(crate) fn uniform(s: &Scorer, xyz: &Vec3) -> Vec3 {
+    match s.metric {
+        Metric::DeltaEItp => {
+            let i = xyz_nits_to_ictcp(xyz);
+            Vec3::new(720.0 * i.x, 360.0 * i.y, 720.0 * i.z)
+        }
+        _ => crate::difference::xyz_to_lab(xyz, &s.lab_white),
+    }
+}
+
+/// Turns a difference in [`uniform`] into one whose length is about the metric's ΔE at the
+/// target (CIEDE2000's lightness, chroma and hue weights).
+pub(crate) fn weights(s: &Scorer, t: &Vec3) -> [V3; 3] {
+    if s.metric == Metric::DeltaEItp {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let (c, h) = (t.y.hypot(t.z), t.z.atan2(t.y));
+    let l2 = (t.x - 50.0).powi(2);
+    let sl = 1.0 + 0.015 * l2 / (20.0 + l2).sqrt();
+    let (sc, sh) = (1.0 + 0.045 * c, 1.0 + 0.015 * c);
+    [[1.0 / sl, 0.0, 0.0], [0.0, h.cos() / sc, h.sin() / sc], [0.0, -h.sin() / sh, h.cos() / sh]]
 }
 
 /// A point the spline acts on: its state (ratios, norm) and the reduced basis there.
@@ -223,36 +247,12 @@ impl SplineFit<'_> {
         to_di(&(self.input.rgb_to_xyz_d65() * *cam))
     }
 
-    /// A near-uniform colour space for the residuals: CIELAB, or ICtCp scaled to ΔE ITP.
-    fn uniform(&self, xyz: &Vec3) -> Vec3 {
-        match self.scorer.metric {
-            Metric::DeltaEItp => {
-                let i = xyz_nits_to_ictcp(xyz);
-                Vec3::new(720.0 * i.x, 360.0 * i.y, 720.0 * i.z)
-            }
-            _ => self.lab(xyz),
-        }
-    }
-
     fn lab(&self, xyz: &Vec3) -> Vec3 {
         crate::difference::xyz_to_lab(xyz, &self.scorer.lab_white)
     }
 
     fn xyz(&self, code: [f32; 3]) -> Vec3 {
         self.output.rgb_to_xyz() * self.output.decode(&Vec3::new(code[0] as f64, code[1] as f64, code[2] as f64))
-    }
-
-    /// Turns a difference in [`Self::uniform`] into one whose length is about the metric's
-    /// ΔE at the target (CIEDE2000's lightness, chroma and hue weights).
-    fn weights(&self, t: &Vec3) -> [V3; 3] {
-        if self.scorer.metric == Metric::DeltaEItp {
-            return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        }
-        let (c, h) = (t.y.hypot(t.z), t.z.atan2(t.y));
-        let l2 = (t.x - 50.0).powi(2);
-        let sl = 1.0 + 0.015 * l2 / (20.0 + l2).sqrt();
-        let (sc, sh) = (1.0 + 0.045 * c, 1.0 + 0.015 * c);
-        [[1.0 / sl, 0.0, 0.0], [0.0, h.cos() / sc, h.sin() / sc], [0.0, -h.sin() / sh, h.cos() / sh]]
     }
 
     /// The spline, or why there is none.
@@ -312,7 +312,7 @@ impl SplineFit<'_> {
         };
         let as_f64 = |c: [f32; 3]| c.map(|v| v as f64);
         let lab_of = |c: [f32; 3]| -> V3 { self.lab(&self.xyz(c)).into() };
-        let uni_of = |c: [f32; 3]| -> V3 { self.uniform(&self.xyz(c)).into() };
+        let uni_of = |c: [f32; 3]| -> V3 { uniform(&self.scorer, &self.xyz(c)).into() };
 
         // The spline's own fold check: every state on the fold grid, and 15 % beyond it.
         let grid_states: Vec<([f32; 3], f32)> = parallel_map(self.fold_grid, self.threads, |p| drt.ratios(*p));
@@ -464,8 +464,8 @@ impl SplineFit<'_> {
                 let (mut h, mut g) = rows_of(train.len(), &|i| {
                     let p = &train[i];
                     let (o, j) = slopes(p, dot(&p.b, &th), &uni_of);
-                    let t = self.uniform(&targets[i]);
-                    let m = self.weights(&t);
+                    let t = uniform(&self.scorer, &targets[i]);
+                    let m = weights(&self.scorer, &t);
                     let d = [o[0] - t.x, o[1] - t.y, o[2] - t.z];
                     let r: V3 = std::array::from_fn(|a| (0..3).map(|b| m[a][b] * d[b]).sum());
                     // Scaled so the residual's length is the exact ΔE.
@@ -713,7 +713,7 @@ fn own_scan(s: &HueSpline, states: &[([f32; 3], f32)], margin: f64, threads: usi
 
 /// `fold_measure`'s normalised determinant from the outputs at ± steps of each input
 /// channel (+r, −r, +g, −g, +b, −b); 1 where an output is at a clip limit.
-fn six_det(o: &[V3; 6]) -> f64 {
+pub(crate) fn six_det(o: &[V3; 6]) -> f64 {
     if o.iter().flatten().any(|v| *v <= 0.002 || *v >= 0.998) {
         return 1.0;
     }
@@ -725,7 +725,7 @@ fn six_det(o: &[V3; 6]) -> f64 {
 }
 
 /// Second difference of channel `c` along three points; None where it clips.
-fn second_difference(o: &[V3; 3], c: usize) -> Option<f64> {
+pub(crate) fn second_difference(o: &[V3; 3], c: usize) -> Option<f64> {
     (!o.iter().any(|p| p[c] <= 1e-6 || p[c] >= 1.0 - 1e-6)).then(|| o[0][c] - 2.0 * o[1][c] + o[2][c])
 }
 
