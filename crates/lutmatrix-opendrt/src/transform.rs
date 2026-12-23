@@ -563,14 +563,14 @@ impl OpenDrt {
         self.render(rgb, tsn, key)
     }
 
-    /// The RGB ratios and tonescale norm after Hue Shaping's Fourier curves, where its
-    /// spline works (for fitting the spline: [`OpenDrt::from_ratios`] does the rest).
+    /// The RGB ratios and tonescale norm after everything in Hue Shaping but its spline,
+    /// where the spline works (for fitting the spline: [`OpenDrt::from_ratios`] does the rest).
     pub fn ratios(&self, input: [f32; 3]) -> ([f32; 3], f32) {
         let (rgb, tsn) = self.to_ratios(input);
         let r = [rgb.x, rgb.y, rgb.z];
         match self.cfg.hue_shape.as_ref() {
             Some(hs) => {
-                let (r, l) = hs.curves(r, tsn, self.cfg.hue_shape_amount);
+                let (r, l) = hs.before_spline(r, tsn, self.cfg.hue_shape_amount);
                 (r, tsn * l)
             }
             None => (r, tsn),
@@ -593,6 +593,12 @@ impl OpenDrt {
         // "Convert from input gamut into P3-D65"
         rgb = vdot(&self.in_to_xyz, rgb);
         rgb = vdot(&MATRIX_XYZ_TO_P3D65, rgb);
+
+        // Hue Shaping's film layers (added; not in stock OpenDRT, D57).
+        if let Some(l) = cfg.hue_shape.as_ref().and_then(|h| h.layers.as_ref()) {
+            let f = l.film.apply([rgb.x, rgb.y, rgb.z], cfg.hue_shape_amount);
+            rgb = f3(f[0], f[1], f[2]);
+        }
 
         // "Rendering Space: "Desaturate" to control scale of the color volume in the rgb ratios."
         let rs_w = f3(p.rs_rw, 1.0 - p.rs_rw - p.rs_bw, p.rs_bw);

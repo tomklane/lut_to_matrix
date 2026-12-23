@@ -20,6 +20,8 @@
 //! Not ported: the tonescale overlay (`crv_enable`), which only draws a curve on screen.
 
 mod params;
+pub mod film;
+pub mod poly;
 pub mod shape;
 pub mod spline;
 mod spline_centres;
@@ -31,7 +33,9 @@ pub use params::{
     Config, ADDED_DISPLAY_ENCODINGS, DisplayGamut, Eotf, InputGamut, InputOetf, Kind, LookParams, ParamInfo, Presets, ToneParams,
     ToneTint, TONE_TINT_LO, TONE_TINT_POINTS,
 };
-pub use shape::HueShape;
+pub use film::FilmLayers;
+pub use poly::HuePoly;
+pub use shape::{HueLayers, HueShape};
 pub use spline::HueSpline;
 pub use transform::OpenDrt;
 

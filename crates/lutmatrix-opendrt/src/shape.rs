@@ -27,6 +27,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::film::FilmLayers;
+use crate::poly::HuePoly;
 use crate::spline::{move_ratios, HueSpline};
 
 /// Fourier order.
@@ -47,14 +49,25 @@ pub const HUE_SHAPE_MID: f32 = 0.18;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HueShape {
     pub c: [[[f32; 3]; HUE_SHAPE_NC]; 2],
-    /// The TPS3D part, applied after the Fourier curves (None: curves only; D56).
+    /// Film layers (before OpenDRT's colour work) and polynomials (after the Fourier
+    /// curves), fitted together (None: curves only; D57).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<HueLayers>,
+    /// The TPS3D part, applied last (D56).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline: Option<HueSpline>,
 }
 
+/// The two parts of Hue Shaping fitted together (D57).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct HueLayers {
+    pub film: FilmLayers,
+    pub poly: HuePoly,
+}
+
 impl Default for HueShape {
     fn default() -> Self {
-        HueShape { c: [[[0.0; 3]; HUE_SHAPE_NC]; 2], spline: None }
+        HueShape { c: [[[0.0; 3]; HUE_SHAPE_NC]; 2], layers: None, spline: None }
     }
 }
 
@@ -114,6 +127,7 @@ impl HueShape {
     /// Every coefficient inside its bounds (and finite), and a valid spline.
     pub fn in_bounds(&self) -> bool {
         self.spline.is_none_or(|s| s.is_valid())
+            && self.layers.is_none_or(|l| l.film.is_valid() && l.poly.is_finite())
             && self.to_vec().iter().zip(Self::bounds()).all(|(v, (lo, hi))| v.is_finite() && *v >= lo - 1e-6 && *v <= hi + 1e-6)
     }
 
@@ -121,10 +135,22 @@ impl HueShape {
     /// on the norm). Mirrored operation for operation by `hue_shape` / `hue_shape_lum` in
     /// the written DCTL.
     pub fn apply(&self, r: [f32; 3], tsn: f32, amt: f32) -> ([f32; 3], f32) {
-        let (r, l) = self.curves(r, tsn, amt);
+        let (r, l) = self.before_spline(r, tsn, amt);
         match &self.spline {
             Some(s) => {
                 let d = s.shift(r, tsn * l, amt);
+                (move_ratios(r, d[0], d[1]), l * d[2].exp2())
+            }
+            None => (r, l),
+        }
+    }
+
+    /// The curves, then the polynomials.
+    pub fn before_spline(&self, r: [f32; 3], tsn: f32, amt: f32) -> ([f32; 3], f32) {
+        let (r, l) = self.curves(r, tsn, amt);
+        match &self.layers {
+            Some(p) => {
+                let d = p.poly.shift(r, tsn * l, amt);
                 (move_ratios(r, d[0], d[1]), l * d[2].exp2())
             }
             None => (r, l),
