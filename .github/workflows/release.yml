@@ -94,6 +94,10 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.skip != 'true'
     uses: ./.github/workflows/ci.yml
+    with:
+      # The same code passed on Apple Silicon before it was merged. Intel covers the other
+      # half of the universal app, and doesn't wait for GitHub's scarce arm64 Macs (D59).
+      macos: macos-15-intel
 
   build:
     name: build (${{ matrix.name }})

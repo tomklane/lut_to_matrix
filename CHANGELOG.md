@@ -20,6 +20,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The noise safety check now says what it tests: 95% of colours stay below ×1.30 the LUT's
   brightness noise. It was worded "No noisier than the LUT".
 - Batch's time estimate before a run counts film layers and noise caps.
+- Releases are also tested on an Intel Mac (DECISIONS D59); Apple Silicon is tested before
+  every merge, as before.
 
 ## [0.19.0] - 2026-12-23
 

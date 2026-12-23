@@ -1115,3 +1115,14 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - The preset library and the batch table show the 95th percentile, with the worst in the
   tooltip or details: the worst is a single colour, often a dark one.
 - Reports saved by older versions lack the new fields and show the figures they have.
+
+## D59 — A release repeats the tests on an Intel Mac (user request 2026-12-23)
+- GitHub's arm64 Macs have been short since November 2026: a job that gets none within 15
+  minutes is cancelled, which held back the 0.18.0–0.20.0 releases although nothing failed.
+- Pull requests and pushes to main still test on Apple Silicon (`macos-latest`). The release's
+  repeat of the same tests runs on `macos-15-intel`, which is free for public repositories and
+  not affected, and covers the Intel half of the universal app, which no Mac tested before.
+- The installer is still built on Apple Silicon and holds both versions.
+- So release only code that went through a pull request or a push to main with CI green.
+- Not chosen: skipping the repeat; paid larger runners (need an organization on a paid plan,
+  and aren't faster for certain); a self-hosted runner (unsafe on a public repository).
