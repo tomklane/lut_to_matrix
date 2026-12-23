@@ -16,10 +16,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Noise in the Batch results (a sortable column, details per LUT, three CSV columns) and in
   the preset library.
 
+### Fixed
+- OpenDRT Match: for a LUT whose first fit folds colours, the fold guard could give up more
+  accuracy than needed, depending on tiny rounding differences (DECISIONS D60). It now tries
+  two more routes and keeps the closest fold-free one. Such fits take a little longer.
+
 ### Changed
 - The noise safety check now says what it tests: 95% of colours stay below ×1.30 the LUT's
   brightness noise. It was worded "No noisier than the LUT".
 - Batch's time estimate before a run counts film layers and noise caps.
+- Releases are also tested on an Intel Mac (DECISIONS D59); Apple Silicon is tested before
+  every merge, as before.
 
 ## [0.19.0] - 2026-12-23
 

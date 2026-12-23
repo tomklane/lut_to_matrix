@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_call: # the Release workflow runs these same tests
+    inputs:
+      macos:
+        description: "macOS runner to test on"
+        type: string
+        default: macos-latest
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,7 +20,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        # Pushes and pull requests test on Apple Silicon (macos-latest); a release repeats the
+        # tests on Intel (D59).
+        os: ["${{ inputs.macos || 'macos-latest' }}", windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
