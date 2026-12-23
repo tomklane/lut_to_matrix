@@ -565,7 +565,7 @@ fn hue_layer_functions(layers: &[(usize, HueLayers)]) -> String {
     f.push_str(&format!(
         "    return x*(1.0f + s*({} + s*(0.075f + s*({} + s*{}))));\n  }}\n",
         lit(-0.166_666_67),
-        lit(-0.044_642_857),
+        lit(-0.044_642_86),
         lit(0.030_381_944)
     ));
     f.push_str("  float r = _logf(u + _sqrtf(u*u + 1.0f));\n  return x < 0.0f ? -r : r;\n}\n\n");

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// P3-D65 → DaVinci Wide Gamut, linear: the inverse of OpenDRT's own
 /// `matrix_xyz_to_p3d65 · matrix_davinciwg_to_xyz`.
 pub const P3D65_TO_DWG: [[f32; 3]; 3] =
-    [[0.673_517_24, 0.201_591_53, 0.124_891_23], [0.060_329_06, 0.750_034_2, 0.189_636_73], [0.056_543_8, 0.127_074_17, 0.816_382_05]];
+    [[0.673_517_2, 0.201_591_53, 0.124_891_23], [0.060_329_06, 0.750_034_2, 0.189_636_73], [0.056_543_8, 0.127_074_17, 0.816_382_05]];
 /// DaVinci Wide Gamut → P3-D65, linear (OpenDRT's `matrix_xyz_to_p3d65 · matrix_davinciwg_to_xyz`).
 pub const DWG_TO_P3D65: [[f32; 3]; 3] =
     [[1.531_543_7, -0.387_184_97, -0.144_358_75], [-0.100_317_664, 1.413_254_7, -0.312_937_08], [-0.090_461_954, -0.193_163_57, 1.283_625_5]];
@@ -52,7 +52,7 @@ pub(crate) fn asinh(x: f32) -> f32 {
     let u = x.max(-x);
     if u < ASINH_SERIES {
         let s = x * x;
-        return x * (1.0 + s * (-0.166_666_67 + s * (0.075 + s * (-0.044_642_857 + s * 0.030_381_944))));
+        return x * (1.0 + s * (-0.166_666_67 + s * (0.075 + s * (-0.044_642_86 + s * 0.030_381_944))));
     }
     let r = (u + (u * u + 1.0).sqrt()).ln();
     if x < 0.0 { -r } else { r }
@@ -79,6 +79,8 @@ fn mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 impl FilmLayers {
     /// The layers on linear P3-D65 `rgb`, the matrices' departure from identity times
     /// `amt`. Mirrored operation for operation by `film_layers` in the written DCTL.
+    // max then min, as the DCTL: also defined for NaN.
+    #[allow(clippy::manual_clamp)]
     pub fn apply(&self, rgb: [f32; 3], amt: f32) -> [f32; 3] {
         let mut d = mul(&P3D65_TO_DWG, rgb);
         for (a, m) in self.a.iter().zip(&self.m) {

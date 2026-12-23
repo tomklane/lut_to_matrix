@@ -357,7 +357,7 @@
     <div class="row">
       <div class="label">
         Matching settings
-        <div class="sub">From OpenDRT Match: tone tint {app.match.tone_tint ? "on" : "off"} · hue shaping {app.match.hue_shape ? (app.match.hue_spline ? "on (TPS3D)" : "on") : "off"} · effort {effort.toLowerCase()} · smoothing {app.match.regularization === 0 ? "off" : app.match.regularization}</div>
+        <div class="sub">From OpenDRT Match: tone tint {app.match.tone_tint ? "on" : "off"} · hue shaping {app.match.hue_shape ? `on${app.match.hue_layers ? ", film layers" : ""}${app.match.tps3d ? ", TPS3D" : ""}` : "off"} · effort {effort.toLowerCase()} · smoothing {app.match.regularization === 0 ? "off" : app.match.regularization}</div>
       </div>
       <div class="value"><button class="btn plain" onclick={() => (app.view = "opendrt")}>Change…</button></div>
     </div>

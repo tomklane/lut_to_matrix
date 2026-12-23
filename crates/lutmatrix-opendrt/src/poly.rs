@@ -18,6 +18,9 @@
 //! every colour, every exposure and every amount from 0 to 1, not samples of them. (The
 //! proof is of the real-valued formula; f32 rounding is about 10⁻⁷.)
 
+// Small fixed-size matrix code reads best with indices.
+#![allow(clippy::needless_range_loop)]
+
 use serde::{Deserialize, Serialize};
 
 use crate::shape::HUE_SHAPE_MID;

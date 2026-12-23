@@ -38,7 +38,10 @@ use crate::spaces::{InputSpace, OutputSpace};
 
 /// Rounds of scan and refit; LM steps in the first and in later ones.
 const ROUNDS: usize = 9;
-const STEPS: (usize, usize) = (50, 12);
+const STEPS: (usize, usize) = (50, 30);
+/// Turning points the film layers start from, in stops from middle gray: every pair is
+/// tried in the first round and the closest carried on.
+const STARTS: [[f64; 2]; 2] = [[-4.0, 4.0], [-2.0, 2.0]];
 /// Penalty weights: noise ratio above the limit, fold determinant, second difference,
 /// relative luminance drop per ⅛ stop, the polynomials' volume, a film layer's determinant.
 const W_NOISE: f64 = 20.0;
@@ -58,7 +61,7 @@ const W_OFF: f64 = 0.1;
 /// Weight of a gray (its colour is fixed by construction; the look must not move it).
 const W_GRAY: f64 = 2.0;
 /// Pull to the starting values, in unit ranges: everything but the polynomials; they.
-const PULL: (f64, f64) = (0.3, 1.0);
+const PULL: (f64, f64) = (0.3, 1.5);
 /// Errors above this ΔE count by their square root (colours beyond reach don't dominate).
 const FAR: f64 = 8.0;
 
@@ -69,7 +72,7 @@ const N_POLY: usize = 3 * POLY_LEVELS * POLY_TERMS;
 /// amounts; polynomial coefficients.
 const TURN: (f64, f64) = (-10.0, 18.0);
 const MIX: f64 = 1.6;
-const COEF: f64 = 4.0;
+const COEF: f64 = 6.0;
 /// Steps of the numeric derivatives: unknowns (unit ranges), and the shift.
 const STEP: f64 = 2e-3;
 const H: f64 = 4e-3;
@@ -163,6 +166,7 @@ struct Limits {
     sharp: f64,
     sharp_cap: f64,
     drop: f64,
+    volume: f64,
 }
 
 /// Points found by the scans, as indices.
@@ -296,30 +300,234 @@ impl LayerFit<'_> {
         r.map(|v| if v.is_finite() { v } else { 1e3 })
     }
 
+    /// Levenberg–Marquardt from `u`: the best unknowns found, and their cost.
+    #[allow(clippy::too_many_arguments)]
+    fn solve(&self, vars: &Vars, u0: &[f64], mut u: Vec<f64>, terms: &[&Term], dom: &[V3], lim: &Limits, steps: usize) -> (Vec<f64>, f64) {
+        let (nl, nc) = (vars.look_idx.len(), vars.look_idx.len() + N_CURVES);
+        let np = nc + N_FILM;
+        let n = np + N_POLY;
+        let mut used = [false; VARIANTS];
+        for t in terms {
+            used[t.at] = true;
+        }
+        // Terms on the unknowns alone: (row index, slope)s and residual.
+        type Sparse = (Vec<(usize, f64)>, f64);
+        let own = |u: &[f64], slopes: bool| -> Vec<Sparse> {
+            let l = self.layers(vars, u);
+            let mut rows: Vec<Sparse> = (0..n)
+                .map(|k| {
+                    let p = if k < np { PULL.0 } else { PULL.1 };
+                    (vec![(k, p)], p * (u[k] - u0[k]))
+                })
+                .collect();
+            for i in 0..FILM_LAYERS {
+                let m: [f64; 6] = std::array::from_fn(|k| (u[nc + 7 * i + 1 + k] - 0.5) * MIX);
+                let f = |m: &[f64; 6]| W_DET * (1.5 * FILM_MIN_DET - layer_min_det(m));
+                let r = f(&m);
+                if r > 0.0 {
+                    let g = (0..6).map(|k| {
+                        let mut q = m;
+                        q[k] += 1e-6;
+                        (nc + 7 * i + 1 + k, MIX * (f(&q) - r) / 1e-6)
+                    });
+                    rows.push((g.collect(), r));
+                }
+            }
+            let w = lim.volume;
+            rows.extend(parallel_map(dom, self.threads, |&[x, y, z]| {
+                let r = w * (VOLUME_MARGIN - l.poly.volume(x, y, z));
+                if r <= 0.0 {
+                    return (Vec::new(), 0.0);
+                }
+                let mut g = Vec::new();
+                if slopes {
+                    let k = (z.floor() as usize).clamp(1, 4) - 1;
+                    let mut p = l.poly;
+                    for lev in k..k + 4 {
+                        for t in 0..POLY_TERMS {
+                            for o in 0..3 {
+                                let v = p.c[lev][t][o];
+                                p.c[lev][t][o] = v + 1e-3;
+                                let d = (w * (VOLUME_MARGIN - p.volume(x, y, z)) - r) / (p.c[lev][t][o] - v) as f64;
+                                p.c[lev][t][o] = v;
+                                g.push((np + 3 * (lev * POLY_TERMS + t) + o, COEF * d));
+                            }
+                        }
+                    }
+                }
+                (g, r)
+            }));
+            rows
+        };
+        let codes = |d: &Drts, t: &Term| -> Vec<V3> { t.pts.iter().map(|p| as_f64(d.get(t.at).apply(*p))).collect() };
+        let cost = |u: &[f64]| -> f64 {
+            let d = Drts::new(&self.config(vars, u), &used);
+            let a: f64 = parallel_map(terms, self.threads, |t| self.residuals(t.kind, &codes(&d, t), lim).iter().map(|v| v * v).sum::<f64>()).iter().sum();
+            a + own(u, false).iter().map(|r| r.1 * r.1).sum::<f64>()
+        };
+
+        let (mut c0, mut mu, mut slow) = (cost(&u), 1e-2, 0);
+        for _ in 0..steps {
+            let cfg = self.config(vars, &u);
+            let d = Drts::new(&cfg, &used);
+            // State before the polynomials, for their basis.
+            let mut bare = cfg;
+            if let Some(l) = bare.hue_shape.as_mut().and_then(|h| h.layers.as_mut()) {
+                l.poly = Default::default();
+            }
+            let bare = Drts::new(&bare, &used);
+            // One renderer per look, curve and film unknown, a step away.
+            let moved: Vec<(f64, Drts)> = (0..np)
+                .map(|k| {
+                    let h = if u[k] > 0.5 { -STEP } else { STEP };
+                    let mut w = u.clone();
+                    w[k] += h;
+                    (h, Drts::new(&self.config(vars, &w), &used))
+                })
+                .collect();
+            // Slopes of a point's code by every unknown, added to rows with `g`[row]·code.
+            let point = |t: &Term, p: [f32; 3], o: &V3, g: &[V3], rows: &mut [Vec<f64>]| {
+                let mut add = |k: usize, s: V3| {
+                    for (row, g) in rows.iter_mut().zip(g) {
+                        row[k] += g[0] * s[0] + g[1] * s[1] + g[2] * s[2];
+                    }
+                };
+                // With Hue Shaping off, only the look matters.
+                for (k, (h, m)) in moved.iter().enumerate().take(if t.at == OFF { nl } else { np }) {
+                    let q = as_f64(m.get(t.at).apply(p));
+                    add(k, std::array::from_fn(|c| (q[c] - o[c]) / h));
+                }
+                if t.at == OFF {
+                    return;
+                }
+                let (d, amt) = (d.get(t.at), if t.at == HALF { 0.5 } else { 1.0 });
+                let (r, tsn) = d.ratios(p);
+                let js: [V3; 3] = std::array::from_fn(|k| {
+                    let f = |s: f64| {
+                        let mut e = [0f64; 3];
+                        e[k] = s;
+                        as_f64(d.from_ratios(move_ratios(r, e[0] as f32, e[1] as f32), tsn * (e[2] as f32).exp2()))
+                    };
+                    let (a, b) = (f(H), f(-H));
+                    std::array::from_fn(|c| (a[c] - b[c]) / (2.0 * H))
+                });
+                let (r, tsn) = bare.get(t.at).ratios(p);
+                for (i, b) in poly_basis(r, tsn).into_iter().enumerate() {
+                    if b != 0.0 {
+                        for k in 0..3 {
+                            add(np + 3 * i + k, js[k].map(|v| COEF * amt * b * v));
+                        }
+                    }
+                }
+            };
+            let block = 128;
+            let starts: Vec<usize> = (0..terms.len()).step_by(block).collect();
+            let parts: Vec<Option<(DMatrix<f64>, DVector<f64>)>> = parallel_map(&starts, self.threads, |&s| {
+                let (mut j, mut res) = (Vec::new(), Vec::new());
+                for t in &terms[s..(s + block).min(terms.len())] {
+                    let o = codes(&d, t);
+                    let r = self.residuals(t.kind, &o, lim);
+                    let act: Vec<usize> = (0..3).filter(|&a| r[a] != 0.0).collect();
+                    if act.is_empty() {
+                        continue;
+                    }
+                    let mut rows = vec![vec![0.0; n]; act.len()];
+                    for (k, p) in t.pts.iter().enumerate() {
+                        // Slopes of the residuals by this point's code.
+                        let mut g = vec![[0.0; 3]; act.len()];
+                        for c in 0..3 {
+                            let (mut a, mut b) = (o.clone(), o.clone());
+                            a[k][c] += 1e-6;
+                            b[k][c] -= 1e-6;
+                            let (a, b) = (self.residuals(t.kind, &a, lim), self.residuals(t.kind, &b, lim));
+                            for (g, &i) in g.iter_mut().zip(&act) {
+                                g[c] = (a[i] - b[i]) / 2e-6;
+                            }
+                        }
+                        if g.iter().flatten().any(|v| *v != 0.0) {
+                            point(t, *p, &o[k], &g, &mut rows);
+                        }
+                    }
+                    j.extend(rows.into_iter().flatten().map(|v| if v.is_finite() { v } else { 0.0 }));
+                    res.extend(act.iter().map(|&a| r[a]));
+                }
+                if res.is_empty() {
+                    return None;
+                }
+                let j = DMatrix::from_row_slice(res.len(), n, &j);
+                Some((j.tr_mul(&j), j.tr_mul(&DVector::from_vec(res))))
+            });
+            let (mut h, mut g) = (DMatrix::zeros(n, n), DVector::zeros(n));
+            for (a, b) in parts.into_iter().flatten() {
+                h += a;
+                g += b;
+            }
+            for (row, r) in own(&u, true) {
+                for &(i, a) in &row {
+                    g[i] += a * r;
+                    for &(k, b) in &row {
+                        h[(i, k)] += a * b;
+                    }
+                }
+            }
+            let free: Vec<usize> = (0..n).filter(|&k| !((u[k] <= 0.0 && g[k] > 0.0) || (u[k] >= 1.0 && g[k] < 0.0))).collect();
+            let mut gain = 0.0;
+            for _ in 0..10 {
+                let a = DMatrix::from_fn(free.len(), free.len(), |x, y| {
+                    h[(free[x], free[y])] + if x == y { mu * (h[(free[x], free[x])] + 1e-3) } else { 0.0 }
+                });
+                let Some(ch) = a.cholesky() else {
+                    mu *= 8.0;
+                    continue;
+                };
+                let s = ch.solve(&DVector::from_iterator(free.len(), free.iter().map(|&k| g[k])));
+                let mut w = u.clone();
+                for (x, &k) in free.iter().enumerate() {
+                    w[k] = (w[k] - s[x]).clamp(0.0, 1.0);
+                }
+                let c = cost(&w);
+                if c < c0 {
+                    gain = (c0 - c) / c0;
+                    (u, c0) = (w, c);
+                    mu = (mu * 0.3f64).max(1e-6);
+                    break;
+                }
+                mu *= 4.0;
+            }
+            slow = if gain < 1e-3 { slow + 1 } else { 0 };
+            if gain == 0.0 || slow >= 3 {
+                break;
+            }
+        }
+        (u, c0)
+    }
+
     /// The fitted configuration, or why the ordinary fit is kept.
     pub fn fit(&self) -> Result<Config, String> {
         if self.cams.len() < 400 {
             return Err(format!("only {} colours inside the LUT's range", self.cams.len()));
         }
         let vars = self.vars();
-        let (nl, nc) = (vars.look_idx.len(), vars.look_idx.len() + N_CURVES);
-        let np = nc + N_FILM;
-        let n = np + N_POLY;
-        let mut u0 = vars.to_unit(&self.cfg);
-        // Layers that turn logarithmic 2 stops under and over middle gray, mixing nothing.
-        for t in [-2.0, 2.0] {
-            u0.push((t - TURN.0) / TURN.1);
-            u0.extend([0.5; 6]);
-        }
-        u0.extend([0.5; N_POLY]);
-        let mut u = u0.clone();
-        // A trace of mixing: with none, the turning points have no slope.
-        for i in 0..FILM_LAYERS {
-            for k in 0..6 {
-                u[nc + 7 * i + 1 + k] += 2e-3 * (((nc + 7 * i + 1 + k) * 7919 % 13) as f64 - 6.0) / 6.0;
+        let nc = vars.look_idx.len() + N_CURVES;
+        // The starting values with the film layers turning at `turns` and mixing nothing; and
+        // the same with a trace of mixing: with none, the turning points have no slope.
+        let start = |turns: [f64; 2]| -> (Vec<f64>, Vec<f64>) {
+            let mut u0 = vars.to_unit(&self.cfg);
+            for t in turns {
+                u0.push((t - TURN.0) / TURN.1);
+                u0.extend([0.5; 6]);
             }
-        }
-
+            u0.extend([0.5; N_POLY]);
+            let mut u = u0.clone();
+            for i in 0..FILM_LAYERS {
+                for k in 0..6 {
+                    let j = nc + 7 * i + 1 + k;
+                    u[j] += 2e-3 * ((j * 7919 % 13) as f64 - 6.0) / 6.0;
+                }
+            }
+            (u0, u)
+        };
+        let (mut u0, mut u) = start(STARTS[0]);
         let lines = roughness_lines(&self.ring_space, 33);
         let steps: Vec<[[f32; 3]; 2]> =
             exposure_sweeps(&self.ring_space, &self.output).iter().flat_map(|(_, s)| s.windows(2).map(|w| [w[0], w[1]]).collect::<Vec<_>>()).collect();
@@ -356,17 +564,18 @@ impl LayerFit<'_> {
         }
 
         let mut sets = Sets::default();
+        let mut rounds: Vec<(f64, Vec<f64>)> = Vec::new();
         for round in 0..ROUNDS {
             let up = 2f64.powi(round.saturating_sub(3) as i32);
             let nw = W_NOISE * self.noise_limit;
-            // A cap has to hold everywhere, so it tightens from the second round on.
-            let cap_w = if self.noise_cap.is_some() { W_NOISE * 2f64.powi(round as i32) } else { 0.0 };
+            let cap_w = if self.noise_cap.is_some() { W_NOISE * up } else { 0.0 };
             let lim = Limits {
                 noise: [(self.noise_cap.map_or(NOISE_MARGIN, |c| (c - 0.01).min(NOISE_MARGIN)), nw.max(cap_w)), (NOISE_MARGIN, 0.5 * nw)],
                 fold: W_FOLD * up,
                 sharp: W_SHARP * up,
                 sharp_cap,
                 drop: W_DROP * up,
+                volume: W_VOLUME * up,
             };
             let mut extra: Vec<Term> = Vec::new();
             for (at, set) in sets.folds.iter().enumerate() {
@@ -386,200 +595,20 @@ impl LayerFit<'_> {
             }
             extra.extend(sets.noise.iter().filter_map(|&i| noise_term(&self.cap_pts[i], self.cap_ref[i])));
             let terms: Vec<&Term> = base_terms.iter().chain(&extra).collect();
-            let mut used = [false; VARIANTS];
-            for t in &terms {
-                used[t.at] = true;
-            }
             let dom: Vec<V3> = domain.iter().chain(&sets.volume).copied().collect();
 
-            // Terms on the unknowns alone: (row index, slope)s and residual.
-            type Sparse = (Vec<(usize, f64)>, f64);
-            let own = |u: &[f64], slopes: bool| -> Vec<Sparse> {
-                let l = self.layers(&vars, u);
-                let mut rows: Vec<Sparse> = (0..n)
-                    .map(|k| {
-                        let p = if k < np { PULL.0 } else { PULL.1 };
-                        (vec![(k, p)], p * (u[k] - u0[k]))
-                    })
-                    .collect();
-                for i in 0..FILM_LAYERS {
-                    let m: [f64; 6] = std::array::from_fn(|k| (u[nc + 7 * i + 1 + k] - 0.5) * MIX);
-                    let f = |m: &[f64; 6]| W_DET * (1.5 * FILM_MIN_DET - layer_min_det(m));
-                    let r = f(&m);
-                    if r > 0.0 {
-                        let g = (0..6).map(|k| {
-                            let mut q = m;
-                            q[k] += 1e-6;
-                            (nc + 7 * i + 1 + k, MIX * (f(&q) - r) / 1e-6)
-                        });
-                        rows.push((g.collect(), r));
+            let solve = |u0: &[f64], u: Vec<f64>, steps: usize| self.solve(&vars, u0, u, &terms, &dom, &lim, steps);
+            if round == 0 {
+                let mut best = f64::INFINITY;
+                for t in STARTS {
+                    let (a, b) = start(t);
+                    let (b, c) = solve(&a, b, STEPS.0);
+                    if c < best {
+                        (u0, u, best) = (a, b, c);
                     }
                 }
-                let w = W_VOLUME * up;
-                rows.extend(parallel_map(&dom, self.threads, |&[x, y, z]| {
-                    let r = w * (VOLUME_MARGIN - l.poly.volume(x, y, z));
-                    if r <= 0.0 {
-                        return (Vec::new(), 0.0);
-                    }
-                    let mut g = Vec::new();
-                    if slopes {
-                        let k = (z.floor() as usize).clamp(1, 4) - 1;
-                        let mut p = l.poly;
-                        for lev in k..k + 4 {
-                            for t in 0..POLY_TERMS {
-                                for o in 0..3 {
-                                    let v = p.c[lev][t][o];
-                                    p.c[lev][t][o] = v + 1e-3;
-                                    let d = (w * (VOLUME_MARGIN - p.volume(x, y, z)) - r) / (p.c[lev][t][o] - v) as f64;
-                                    p.c[lev][t][o] = v;
-                                    g.push((np + 3 * (lev * POLY_TERMS + t) + o, COEF * d));
-                                }
-                            }
-                        }
-                    }
-                    (g, r)
-                }));
-                rows
-            };
-            let codes = |d: &Drts, t: &Term| -> Vec<V3> { t.pts.iter().map(|p| as_f64(d.get(t.at).apply(*p))).collect() };
-            let cost = |u: &[f64]| -> f64 {
-                let d = Drts::new(&self.config(&vars, u), &used);
-                let a: f64 = parallel_map(&terms, self.threads, |t| self.residuals(t.kind, &codes(&d, t), &lim).iter().map(|v| v * v).sum::<f64>()).iter().sum();
-                a + own(u, false).iter().map(|r| r.1 * r.1).sum::<f64>()
-            };
-
-            let (mut c0, mut mu, mut slow) = (cost(&u), 1e-2, 0);
-            for _ in 0..if round == 0 { STEPS.0 } else { STEPS.1 } {
-                let cfg = self.config(&vars, &u);
-                let d = Drts::new(&cfg, &used);
-                // State before the polynomials, for their basis.
-                let mut bare = cfg;
-                if let Some(l) = bare.hue_shape.as_mut().and_then(|h| h.layers.as_mut()) {
-                    l.poly = Default::default();
-                }
-                let bare = Drts::new(&bare, &used);
-                // One renderer per look, curve and film unknown, a step away.
-                let moved: Vec<(f64, Drts)> = (0..np)
-                    .map(|k| {
-                        let h = if u[k] > 0.5 { -STEP } else { STEP };
-                        let mut w = u.clone();
-                        w[k] += h;
-                        (h, Drts::new(&self.config(&vars, &w), &used))
-                    })
-                    .collect();
-                // Slopes of a point's code by every unknown, added to rows with `g`[row]·code.
-                let point = |t: &Term, p: [f32; 3], o: &V3, g: &[V3], rows: &mut [Vec<f64>]| {
-                    let mut add = |k: usize, s: V3| {
-                        for (row, g) in rows.iter_mut().zip(g) {
-                            row[k] += g[0] * s[0] + g[1] * s[1] + g[2] * s[2];
-                        }
-                    };
-                    // With Hue Shaping off, only the look matters.
-                    for (k, (h, m)) in moved.iter().enumerate().take(if t.at == OFF { nl } else { np }) {
-                        let q = as_f64(m.get(t.at).apply(p));
-                        add(k, std::array::from_fn(|c| (q[c] - o[c]) / h));
-                    }
-                    if t.at == OFF {
-                        return;
-                    }
-                    let (d, amt) = (d.get(t.at), if t.at == HALF { 0.5 } else { 1.0 });
-                    let (r, tsn) = d.ratios(p);
-                    let js: [V3; 3] = std::array::from_fn(|k| {
-                        let f = |s: f64| {
-                            let mut e = [0f64; 3];
-                            e[k] = s;
-                            as_f64(d.from_ratios(move_ratios(r, e[0] as f32, e[1] as f32), tsn * (e[2] as f32).exp2()))
-                        };
-                        let (a, b) = (f(H), f(-H));
-                        std::array::from_fn(|c| (a[c] - b[c]) / (2.0 * H))
-                    });
-                    let (r, tsn) = bare.get(t.at).ratios(p);
-                    for (i, b) in poly_basis(r, tsn).into_iter().enumerate() {
-                        if b != 0.0 {
-                            for k in 0..3 {
-                                add(np + 3 * i + k, js[k].map(|v| COEF * amt * b * v));
-                            }
-                        }
-                    }
-                };
-                let block = 128;
-                let starts: Vec<usize> = (0..terms.len()).step_by(block).collect();
-                let parts: Vec<Option<(DMatrix<f64>, DVector<f64>)>> = parallel_map(&starts, self.threads, |&s| {
-                    let (mut j, mut res) = (Vec::new(), Vec::new());
-                    for t in &terms[s..(s + block).min(terms.len())] {
-                        let o = codes(&d, t);
-                        let r = self.residuals(t.kind, &o, &lim);
-                        let act: Vec<usize> = (0..3).filter(|&a| r[a] != 0.0).collect();
-                        if act.is_empty() {
-                            continue;
-                        }
-                        let mut rows = vec![vec![0.0; n]; act.len()];
-                        for (k, p) in t.pts.iter().enumerate() {
-                            // Slopes of the residuals by this point's code.
-                            let mut g = vec![[0.0; 3]; act.len()];
-                            for c in 0..3 {
-                                let (mut a, mut b) = (o.clone(), o.clone());
-                                a[k][c] += 1e-6;
-                                b[k][c] -= 1e-6;
-                                let (a, b) = (self.residuals(t.kind, &a, &lim), self.residuals(t.kind, &b, &lim));
-                                for (g, &i) in g.iter_mut().zip(&act) {
-                                    g[c] = (a[i] - b[i]) / 2e-6;
-                                }
-                            }
-                            if g.iter().flatten().any(|v| *v != 0.0) {
-                                point(t, *p, &o[k], &g, &mut rows);
-                            }
-                        }
-                        j.extend(rows.into_iter().flatten().map(|v| if v.is_finite() { v } else { 0.0 }));
-                        res.extend(act.iter().map(|&a| r[a]));
-                    }
-                    if res.is_empty() {
-                        return None;
-                    }
-                    let j = DMatrix::from_row_slice(res.len(), n, &j);
-                    Some((j.tr_mul(&j), j.tr_mul(&DVector::from_vec(res))))
-                });
-                let (mut h, mut g) = (DMatrix::zeros(n, n), DVector::zeros(n));
-                for (a, b) in parts.into_iter().flatten() {
-                    h += a;
-                    g += b;
-                }
-                for (row, r) in own(&u, true) {
-                    for &(i, a) in &row {
-                        g[i] += a * r;
-                        for &(k, b) in &row {
-                            h[(i, k)] += a * b;
-                        }
-                    }
-                }
-                let free: Vec<usize> = (0..n).filter(|&k| !((u[k] <= 0.0 && g[k] > 0.0) || (u[k] >= 1.0 && g[k] < 0.0))).collect();
-                let mut gain = 0.0;
-                for _ in 0..10 {
-                    let a = DMatrix::from_fn(free.len(), free.len(), |x, y| {
-                        h[(free[x], free[y])] + if x == y { mu * (h[(free[x], free[x])] + 1e-3) } else { 0.0 }
-                    });
-                    let Some(ch) = a.cholesky() else {
-                        mu *= 8.0;
-                        continue;
-                    };
-                    let s = ch.solve(&DVector::from_iterator(free.len(), free.iter().map(|&k| g[k])));
-                    let mut w = u.clone();
-                    for (x, &k) in free.iter().enumerate() {
-                        w[k] = (w[k] - s[x]).clamp(0.0, 1.0);
-                    }
-                    let c = cost(&w);
-                    if c < c0 {
-                        gain = (c0 - c) / c0;
-                        (u, c0) = (w, c);
-                        mu = (mu * 0.3f64).max(1e-6);
-                        break;
-                    }
-                    mu *= 4.0;
-                }
-                slow = if gain < 1e-3 { slow + 1 } else { 0 };
-                if gain == 0.0 || slow >= 3 {
-                    break;
-                }
+            } else {
+                u = solve(&u0, u, STEPS.1).0;
             }
 
             // Scans: anything over a limit joins its penalty set.
@@ -622,21 +651,24 @@ impl LayerFit<'_> {
                     sets.volume.push(at);
                 }
             }
+            rounds.push((self.error(&cfg), u.clone()));
             if over == 0 {
                 break;
             }
         }
 
-        // The strongest step from the ordinary fit that makes nothing worse than it.
+        // The closest round that makes nothing worse than the ordinary fit; if none does, the
+        // last one (the one held hardest) moved back towards it.
         let gates = self.gates();
-        let mut why = String::new();
-        for k in [1.0, 0.9, 0.75, 0.5] {
-            let w: Vec<f64> = u.iter().zip(&u0).map(|(a, b)| b + k * (a - b)).collect();
+        let last = self.problem(&self.config(&vars, &u), &gates);
+        let Some(why) = last else { return Ok(self.config(&vars, &u)) };
+        rounds.pop();
+        rounds.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let back = [0.9, 0.75, 0.5].map(|k| u.iter().zip(&u0).map(|(a, b)| b + k * (a - b)).collect::<Vec<f64>>());
+        for w in rounds.into_iter().map(|r| r.1).chain(back) {
             let c = self.config(&vars, &w);
-            match self.problem(&c, &gates) {
-                None => return Ok(c),
-                Some(p) if why.is_empty() => why = p,
-                _ => {}
+            if self.problem(&c, &gates).is_none() {
+                return Ok(c);
             }
         }
         Err(why)
