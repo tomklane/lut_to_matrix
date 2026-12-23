@@ -1066,7 +1066,8 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   B-splines in tanh-squeezed exposure. 105 numbers. They vanish at neutral.
 - **Proof** (`HuePoly::prove`): X, Y and z live in a bounded box where the Jacobian
   determinant is a polynomial expression, so interval arithmetic bounds it from below over
-  a whole box; boxes are split until every bound is positive. The amount is minimised over
+  a whole box (from the values, and from the centre and the range of the slopes); boxes are
+  split until every bound is positive (70,000 for the print LUT's fit, 0.4 s). The amount is minimised over
   exactly (a cubic in it). Checked by tests against differences, a random search and 20,000
   random boxes, and on real fits by a separate Python calculation (6 million points).
   An early fit had a fold at +7 stops, outside the ±6-stop scan; the proof found it. The
@@ -1089,10 +1090,10 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   fails, the closest earlier round that passes; else a step back towards the ordinary fit;
   else the ordinary fit, with a note.
 - **Print LUT** (as D56; app's ΔE2000 / brightness noise 95th percentile / worst): Balanced
-  0.90 / 1.10× / 1.27×; Quieter 0.94 / 1.07× / 1.29×; cap 1.2: 1.16 / 1.03× / 1.15×; 1.1:
+  0.89 / 1.09× / 1.24×; Quieter 0.94 / 1.07× / 1.29×; cap 1.2: 1.16 / 1.03× / 1.15×; 1.1:
   1.12 / 1.02× / 1.09×; 1.0: 1.85 / 0.95× / 1.00×. On these samples (mostly −4…+3 stops)
   TPS3D is a little closer (0.78, 0.87, 0.92, 1.08, 1.52); on the wider held-out set the
-  layers are (1.03 / 1.8° against 1.24 / 2.2°), most of it above +3 stops. Sharpest
+  layers are (1.04 / 1.8° against 1.24 / 2.2°), most of it above +3 stops. Sharpest
   transition 0.149 (stock 0.150). Folds: 0 at every amount and tonescale.
 - **Cost:** about 350 operations and 20 roots, logs and exponentials a pixel, against about
   4,000 and 256 for TPS3D. In the f32 port on a CPU: 250 against 450 ns. Not measured on a

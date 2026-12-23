@@ -13,7 +13,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   channels as a print film's dyes do, then low-order polynomials over exposure. They follow
   hue warping that changes with exposure and saturation, as TPS3D did in 0.18.0, with about
   a tenth of its arithmetic per pixel. On a print LUT, held-out colours from −3.5 to +6.5
-  stops: mean ΔE2000 1.03 (TPS3D 1.24, neither 2.80), mean hue error 1.8° (2.2°, 5.8°).
+  stops: mean ΔE2000 1.04 (TPS3D 1.24, neither 2.80), mean hue error 1.8° (2.2°, 5.8°).
 - The new stages can't fold colours, by proof instead of by scanning: over every colour,
   exposure and Hue Shaping Amount. The DCTL writer repeats the proof and refuses a preset
   that fails it.

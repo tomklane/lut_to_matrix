@@ -222,11 +222,7 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
         "creative white presets",
     )?;
     src = add_tone_tint_functions(src, &presets.iter().filter_map(|p| p.tone_tint).collect::<Vec<_>>())?;
-    for (p, name) in presets.iter().zip(&clean) {
-        if let Some(l) = p.hue_shape.and_then(|h| h.layers) {
-            l.poly.prove().map_err(|e| WriteError::Folds(name.clone(), e))?;
-        }
-    }
+    prove_all(presets, &clean)?;
     src = add_hue_shape_functions(src, &presets.iter().filter_map(|p| p.hue_shape).collect::<Vec<_>>())?;
 
     // Modification notice (GPLv3 §5a).
@@ -332,6 +328,25 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
     )?;
     debug_assert!(src.is_ascii());
     Ok(src)
+}
+
+/// Proves every preset's polynomials free of folds, in parallel (a fraction of a second each).
+fn prove_all(presets: &[LutMatchPreset], names: &[String]) -> Result<(), WriteError> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Result<(), WriteError>> = std::thread::scope(|s| {
+        let work = || {
+            while let Some(i) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|i| *i < presets.len()) {
+                if let Some(l) = presets[i].hue_shape.and_then(|h| h.layers) {
+                    l.poly.prove().map_err(|e| WriteError::Folds(names[i].clone(), e))?;
+                }
+            }
+            Ok(())
+        };
+        let jobs: Vec<_> = (0..threads.min(presets.len())).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().map(|j| j.join().expect("the proof doesn't panic")).collect()
+    });
+    results.into_iter().collect()
 }
 
 fn matrix_define(name: &str, m: &M3) -> String {

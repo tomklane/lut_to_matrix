@@ -14,7 +14,8 @@
 //! **No folds, proven** ([`HuePoly::prove`]): the map folds nowhere if the determinant of
 //! its Jacobian is positive everywhere. X, Y and z live in a bounded box, and there the
 //! determinant is a polynomial expression, so interval arithmetic gives a true lower bound
-//! over a whole box at once; boxes are split until each bound is positive. That covers
+//! over a whole box at once (from the values, and from the centre's value and the range of
+//! the slopes; the better of the two); boxes are split until each bound is positive. That covers
 //! every colour, every exposure and every amount from 0 to 1, not samples of them. (The
 //! proof is of the real-valued formula; f32 rounding is about 10⁻⁷.)
 
@@ -36,7 +37,8 @@ pub const POLY_P: f32 = 0.412_198_6;
 /// z per stop at mid-gray: 2/7.
 const Z_PER_STOP: f64 = 2.0 / 7.0;
 /// The proof gives up (and the polynomial is refused) past this many boxes.
-const MAX_BOXES: usize = 400_000;
+/// (Real fits take up to about 100,000, under half a second.)
+const MAX_BOXES: usize = 1_500_000;
 
 /// `c[level][term]` = (Δu, Δv, Δlog2 tsn).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -166,50 +168,77 @@ impl HuePoly {
 
     /// Bounds of the smallest determinant over amounts, on a box: X, Y, and z = k + t.
     fn bound(&self, x: I, y: I, k: usize, t: I) -> (f64, f64) {
-        // Shift's slopes by X, by Y and by z, per output.
-        let mut p = [[I(0.0, 0.0); 3]; 3];
-        let (tm, d) = (mid(t), I(-(t.1 - t.0) / 2.0, (t.1 - t.0) / 2.0));
-        let (x2, y2, xy) = (sq(x), sq(y), x * y);
+        // Five polynomials in (X, Y, t), each bounded two ways: by interval arithmetic, and
+        // by its value at the centre and the range of its slopes (tighter on small boxes).
+        let box_ = [x, y, t];
+        let m = box_.map(mid);
+        let var = |i: usize| Slope { v: box_[i], d: std::array::from_fn(|j| I((i == j) as u8 as f64, (i == j) as u8 as f64)) };
+        let at = self.factors::<f64>(m[0], m[1], k, m[2], m[2]);
+        let over = self.factors(var(0), var(1), k, var(2), m[2]);
+        let [a, b, e, f, g]: [I; 5] = std::array::from_fn(|i| {
+            let mut s = c(at[i]);
+            for j in 0..3 {
+                s = s + over[i].d[j] * (box_[j] - c(m[j]));
+            }
+            meet(s, over[i].v)
+        });
+        // q = √(1 − X² − Y²), and dz/dl = (2/7)(1 − (z − 3)²/4).
+        let q2 = meet(c(1.0) - sq(x) - sq(y), I(0.0, 1.0));
+        let q2 = q2 * c(1.0 / (POLY_RADIUS * POLY_RADIUS) as f64);
+        let q = I(q2.0.max(0.0).sqrt(), q2.1.max(0.0).sqrt());
+        let h = (c(k as f64 - 3.0) + t) * c(0.5);
+        let dz = meet(c(1.0) - sq(h), I(0.0, 1.0)) * c(Z_PER_STOP);
+        // det(I + amount·J) = 1 + amount·(trace) + amount²·(principal minors) + amount³·det J.
+        let tr = q * a + dz * g;
+        let m2 = q2 * b + q * dz * e;
+        let m3 = q2 * dz * f;
+        // The amount is never negative, so the lowest coefficients give the lowest value.
+        (cubic_min(tr.0, m2.0, m3.0), cubic_min(tr.1, m2.1, m3.1))
+    }
+
+    /// The Jacobian J of the shift by (u, v, l) has rows q/R·U, q/R·W and dz/dl·Z, where U, W
+    /// and Z are polynomials in X, Y and t (dX/dx = q(1 − X²), dX/dy = −qXY, …). Returns
+    /// U₀ + W₁, UW's minor, the minors with Z, det [U W Z], and Z₂. `tm`: where the knot
+    /// span's cubics are expanded (the box's centre, so bounds are tight).
+    fn factors<N: Num>(&self, x: N, y: N, k: usize, t: N, tm: f64) -> [N; 5] {
+        let zero = N::of(0.0);
+        // The shift's slopes by X, by Y and by z, per output.
+        let mut p = [[zero; 3]; 3];
+        let d = t - N::of(tm);
+        let (x2, y2, xy) = (x.sq(), y.sq(), x * y);
         let mono = [x, y, x2, xy, y2];
-        let by_x = [c(1.0), c(0.0), c(2.0) * x, y, c(0.0)];
-        let by_y = [c(0.0), c(1.0), c(0.0), x, c(2.0) * y];
+        let two = N::of(2.0);
+        let by_x = [Some(N::of(1.0)), None, Some(two * x), Some(y), None];
+        let by_y = [None, Some(N::of(1.0)), None, Some(x), Some(two * y)];
         for o in 0..3 {
             for i in 0..POLY_TERMS {
                 let g = |m: usize| self.c[k - 1 + m][i][o] as f64;
                 let (p0, p1, p2, p3) = (g(0), g(1), g(2), g(3));
-                // The coefficient along the knot span: a cubic in t, expanded about the
-                // box's centre so its bounds are tight.
+                // The coefficient along the knot span: a cubic in t.
                 let a = [(p0 + 4.0 * p1 + p2) / 6.0, (p2 - p0) / 2.0, (p0 - 2.0 * p1 + p2) / 2.0, (p3 - 3.0 * p2 + 3.0 * p1 - p0) / 6.0];
                 let e0 = a[0] + tm * (a[1] + tm * (a[2] + tm * a[3]));
                 let e1 = a[1] + tm * (2.0 * a[2] + 3.0 * tm * a[3]);
                 let e2 = a[2] + 3.0 * tm * a[3];
-                let v = c(e0) + d * (c(e1) + d * (c(e2) + d * c(a[3])));
-                let s = c(e1) + d * (c(2.0 * e2) + d * c(3.0 * a[3]));
-                p[0][o] = p[0][o] + v * by_x[i];
-                p[1][o] = p[1][o] + v * by_y[i];
+                let v = N::of(e0) + d * (N::of(e1) + d * (N::of(e2) + d * N::of(a[3])));
+                let s = N::of(e1) + d * (N::of(2.0 * e2) + d * N::of(3.0 * a[3]));
+                if let Some(b) = by_x[i] {
+                    p[0][o] = p[0][o] + v * b;
+                }
+                if let Some(b) = by_y[i] {
+                    p[1][o] = p[1][o] + v * b;
+                }
                 p[2][o] = p[2][o] + s * mono[i];
             }
         }
-        // dX/dx = q(1 − X²), dX/dy = −qXY, …, q = √(1 − X² − Y²); dz/dl = (2/7)(1 − (z − 3)²/4).
-        let one = c(1.0);
-        let q2 = meet(one - x2 - y2, I(0.0, 1.0));
-        let q = I(q2.0.max(0.0).sqrt(), q2.1.max(0.0).sqrt()) * c(1.0 / POLY_RADIUS as f64);
-        let h = (c(k as f64 - 3.0) + t) * c(0.5);
-        let dz = meet(one - sq(h), I(0.0, 1.0)) * c(Z_PER_STOP);
-        let mut j = [[I(0.0, 0.0); 3]; 3];
-        for o in 0..3 {
-            j[0][o] = q * ((one - x2) * p[0][o] - xy * p[1][o]);
-            j[1][o] = q * ((one - y2) * p[1][o] - xy * p[0][o]);
-            j[2][o] = dz * p[2][o];
-        }
-        // det(I + a·J) = 1 + a·tr J + a²·(principal minors) + a³·det J.
-        let minor = |i: usize, k: usize| j[i][i] * j[k][k] - j[i][k] * j[k][i];
-        let tr = j[0][0] + j[1][1] + j[2][2];
-        let m2 = minor(0, 1) + minor(0, 2) + minor(1, 2);
-        let m3 = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
-            + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
-        // The amount is never negative, so the lowest coefficients give the lowest value.
-        (cubic_min(tr.0, m2.0, m3.0), cubic_min(tr.1, m2.1, m3.1))
+        let one = N::of(1.0);
+        let u: [N; 3] = std::array::from_fn(|o| (one - x2) * p[0][o] - xy * p[1][o]);
+        let w: [N; 3] = std::array::from_fn(|o| (one - y2) * p[1][o] - xy * p[0][o]);
+        let z = p[2];
+        let m01 = u[0] * w[1] - u[1] * w[0];
+        let m12 = w[1] * z[2] - w[2] * z[1];
+        let m02 = u[0] * z[2] - u[2] * z[0];
+        let det = u[0] * m12 - u[1] * (w[0] * z[2] - w[2] * z[0]) + u[2] * (w[0] * z[1] - w[1] * z[0]);
+        [u[0] + w[1], m01, m02 + m12, det, z[2]]
     }
 }
 
@@ -234,6 +263,60 @@ pub(crate) fn cubic_min(b: f64, c: f64, d: f64) -> f64 {
         }
     }
     m
+}
+
+/// Numbers the Jacobian is computed in: plain, or an interval with the ranges of its slopes.
+trait Num: Copy + std::ops::Add<Output = Self> + std::ops::Sub<Output = Self> + std::ops::Mul<Output = Self> {
+    fn of(v: f64) -> Self;
+    fn sq(self) -> Self;
+}
+
+impl Num for f64 {
+    fn of(v: f64) -> f64 {
+        v
+    }
+    fn sq(self) -> f64 {
+        self * self
+    }
+}
+
+/// An interval of values over a box, and of slopes by X, Y and t.
+#[derive(Clone, Copy)]
+struct Slope {
+    v: I,
+    d: [I; 3],
+}
+
+impl Num for Slope {
+    fn of(v: f64) -> Slope {
+        Slope { v: c(v), d: [c(0.0); 3] }
+    }
+    fn sq(self) -> Slope {
+        Slope { v: sq(self.v), d: self.d.map(|d| c(2.0) * self.v * d) }
+    }
+}
+
+impl std::ops::Add for Slope {
+    type Output = Slope;
+    fn add(self, o: Slope) -> Slope {
+        Slope { v: self.v + o.v, d: std::array::from_fn(|i| self.d[i] + o.d[i]) }
+    }
+}
+
+impl std::ops::Sub for Slope {
+    type Output = Slope;
+    fn sub(self, o: Slope) -> Slope {
+        Slope { v: self.v - o.v, d: std::array::from_fn(|i| self.d[i] - o.d[i]) }
+    }
+}
+
+impl std::ops::Mul for Slope {
+    type Output = Slope;
+    // The product rule.
+    #[allow(clippy::suspicious_arithmetic_impl)]
+    fn mul(self, o: Slope) -> Slope {
+        Slope { v: self.v * o.v, d: std::array::from_fn(|i| self.d[i] * o.v + self.v * o.d[i]) }
+    }
 }
 
 /// An interval.

@@ -430,8 +430,9 @@ fn preset_export(name: String, path: String) -> CmdResult<()> {
     std::fs::write(&path, serde_json::to_string_pretty(&p).map_err(err)? + "\n").map_err(err)
 }
 
-/// Write OpenDRT with the named presets (menu order as given) to `path`.
-#[tauri::command]
+/// Write OpenDRT with the named presets (menu order as given) to `path`. Off the main thread:
+/// the no-fold proofs take a fraction of a second a preset.
+#[tauri::command(async)]
 fn opendrt_build(names: Vec<String>, path: String) -> CmdResult<String> {
     let s = store()?;
     let presets = names.iter().map(|n| s.get(n).map(|p| p.to_writer()).map_err(err)).collect::<CmdResult<Vec<_>>>()?;
