@@ -428,7 +428,7 @@ impl SplineFit<'_> {
             };
             // Adds `g · basis` for one output component's shift gradient to a row.
             let add = |row: &mut [f64], b: &[f64], g: V3| {
-                for (r, b) in row.chunks_exact_mut(3).zip(b) {
+                for (r, b) in row.chunks_mut(3).zip(b) {
                     for k in 0..3 {
                         r[k] += g[k] * b;
                     }
