@@ -16,7 +16,7 @@ use lutmatrix_core::dctl;
 use lutmatrix_core::detect::{detect, Detection};
 use lutmatrix_core::film::{measure_stage, Stage, StageMeasure, StockNames};
 use lutmatrix_core::lut::Lut;
-use lutmatrix_core::opendrt_match::{match_opendrt, MatchSettings, OpenDrtMatch};
+use lutmatrix_core::opendrt_match::{match_opendrt, MatchSettings, NoiseReport, OpenDrtMatch};
 use lutmatrix_core::preset_store::{data_dir, import_file, PresetStore, StoredPreset};
 use lutmatrix_core::sample::Settings;
 use lutmatrix_core::spaces::camera::CAMERA_SPACES;
@@ -328,6 +328,8 @@ struct PresetRow {
     /// (metric label, fitted mean) when the preset has a fit report.
     error: Option<(String, f64)>,
     stock_error: Option<f64>,
+    /// Brightness noise against the LUT's: 95th percentile and worst.
+    noise: Option<(f64, f64)>,
     notes: Vec<String>,
 }
 
@@ -354,6 +356,7 @@ fn presets_list() -> CmdResult<PresetList> {
                     .map(|r| (r.metric.label().to_string(), r.fitted.mean))
                     .or_else(|| p.chart.as_ref().map(|c| ("ΔE2000".to_string(), c.after.mean))),
                 stock_error: p.report.as_ref().map(|r| r.stock.mean).or_else(|| p.chart.as_ref().map(|c| c.before.mean)),
+                noise: p.report.as_ref().and_then(|r| r.noise.as_ref()).map(|n| (n.brightness_p95, n.brightness_max)),
                 notes: p
                     .report
                     .as_ref()
@@ -485,6 +488,7 @@ struct PairSummary {
     grey_nits: Option<f32>,
     start: Option<String>,
     safety_ok: Option<bool>,
+    noise: Option<NoiseReport>,
     notes: Vec<String>,
 }
 
@@ -507,6 +511,7 @@ impl From<&PairResult> for PairSummary {
             grey_nits: m.map(|m| m.config.grey_nits),
             start: m.map(|m| m.start.description.clone()),
             safety_ok: m.map(|m| m.safety.ok()),
+            noise: m.and_then(|m| m.noise.clone()),
             notes: m.map(|m| m.notes.clone()).unwrap_or_default(),
         }
     }

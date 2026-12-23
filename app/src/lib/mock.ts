@@ -38,9 +38,9 @@ const cameras: [string, string, string, boolean][] = [
 let presets: PresetRow[] = params.has("empty")
   ? []
   : [
-      { name: "LUT Match Look A", created: "2026-10-17", source_lut: "LookA_LogC3_Rec709.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, notes: [] },
-      { name: "LUT Match Look B", created: "2026-10-17", source_lut: "LookB_LogC3_Rec709.cube", grey_nits: 4.45, error: ["ΔE2000", 2.3], stock_error: 10.47, notes: [] },
-      { name: "LUT Match Print C", created: "2026-10-17", source_lut: "ACES2065_to_PrintC_709G24.cube", grey_nits: 9.49, error: ["ΔE2000", 2.37], stock_error: 4.9, notes: ["luminance fell with rising exposure for 7 colour(s); refitted with brilliance frozen"] },
+      { name: "LUT Match Look A", created: "2026-10-17", source_lut: "LookA_LogC3_Rec709.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, noise: [1.09, 1.24], notes: [] },
+      { name: "LUT Match Look B", created: "2026-10-17", source_lut: "LookB_LogC3_Rec709.cube", grey_nits: 4.45, error: ["ΔE2000", 2.3], stock_error: 10.47, noise: [1.34, 1.61], notes: [] },
+      { name: "LUT Match Print C", created: "2026-10-17", source_lut: "ACES2065_to_PrintC_709G24.cube", grey_nits: 9.49, error: ["ΔE2000", 2.37], stock_error: 4.9, noise: null, notes: ["luminance fell with rising exposure for 7 colour(s); refitted with brilliance frozen"] },
     ];
 
 export async function mockInvoke(cmd: string, args: Record<string, any> = {}): Promise<unknown> {
@@ -98,7 +98,7 @@ export async function mockInvoke(cmd: string, args: Record<string, any> = {}): P
     case "preset_exists":
       return presets.some((p) => p.name.toLowerCase() === String(args.name).toLowerCase());
     case "preset_save":
-      presets = [...presets.filter((p) => p.name !== args.name), { name: args.name, created: "2026-10-17", source_lut: "LookA.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, notes: [] }];
+      presets = [...presets.filter((p) => p.name !== args.name), { name: args.name, created: "2026-10-17", source_lut: "LookA.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, noise: [1.09, 1.24], notes: [] }];
       return args.name;
     case "preset_remove":
       presets = presets.filter((p) => p.name !== args.name);

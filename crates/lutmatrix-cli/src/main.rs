@@ -548,6 +548,9 @@ fn print_match(m: &OpenDrtMatch) {
             "  {:<15} vs the LUT on low-chroma colours: brightness ×{:.2} (95th percentile, worst ×{:.2}), colour ×{:.2} (worst ×{:.2})",
             "Noise", n.brightness_p95, n.brightness_max, n.colour_p95, n.colour_max
         );
+        if let Some(w) = &n.worst {
+            println!("  {:<15}   noisiest: {} at {:+} stops", "", w.colour, w.stops);
+        }
     }
     for r in s.reversals.iter().take(5) {
         println!("  {:<15}   {}: luminance falls {:.1}% at {:+.2} stops", "", r.colour, r.drop_percent, r.at_stops);

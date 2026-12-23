@@ -120,7 +120,12 @@
   /* ---------- running ---------- */
 
   const effort = $derived(app.match.max_iterations <= 60 ? "Quick" : app.match.max_iterations >= 250 ? "Thorough" : "Standard");
-  const perPair = $derived(effort === "Quick" ? 2.5 : effort === "Thorough" ? 12 : 6);
+  // Rough seconds a match on a fast computer; film layers and noise caps take several times
+  // longer. The estimate while running uses the real pace.
+  const perPair = $derived(
+    (effort === "Quick" ? 2.5 : effort === "Thorough" ? 12 : 6) +
+      (app.match.hue_shape && app.match.hue_layers ? 20 : 0) * (app.match.noise_cap !== null ? 3 : 1),
+  );
   function duration(s: number) {
     if (s < 90) return `${Math.max(1, Math.round(s))} s`;
     if (s < 5400) return `${Math.round(s / 60)} min`;
@@ -161,7 +166,7 @@
 
   /* ---------- results ---------- */
 
-  type Key = "name" | "fitted" | "gray" | "stock" | "grey_nits";
+  type Key = "name" | "fitted" | "gray" | "noise" | "stock" | "grey_nits";
   let sortKey = $state<Key>("fitted");
   let sortUp = $state(true);
   function sortBy(k: Key) {
@@ -173,7 +178,7 @@
   }
   const results = $derived.by(() => {
     const r = [...(b?.results ?? [])];
-    const v = (x: PairSummary) => (sortKey === "name" ? 0 : (x[sortKey] ?? Infinity));
+    const v = (x: PairSummary) => (sortKey === "name" ? 0 : sortKey === "noise" ? (x.noise?.brightness_p95 ?? Infinity) : (x[sortKey] ?? Infinity));
     r.sort((a, c) => {
       const d = sortKey === "name" ? a.name.localeCompare(c.name) : v(a) - v(c);
       return sortUp ? d : -d;
@@ -410,6 +415,7 @@
         <button onclick={() => sortBy("name")}>Name{sortKey === "name" ? (sortUp ? " ↑" : " ↓") : ""}</button>
         <button onclick={() => sortBy("fitted")}>Fitted ΔE{sortKey === "fitted" ? (sortUp ? " ↑" : " ↓") : ""}</button>
         <button onclick={() => sortBy("gray")}>Gray axis{sortKey === "gray" ? (sortUp ? " ↑" : " ↓") : ""}</button>
+        <button onclick={() => sortBy("noise")} title="Brightness noise against the LUT's: 95% of colours are below this. ×1 is as noisy as the LUT">Noise{sortKey === "noise" ? (sortUp ? " ↑" : " ↓") : ""}</button>
         <button onclick={() => sortBy("stock")}>Stock{sortKey === "stock" ? (sortUp ? " ↑" : " ↓") : ""}</button>
         <button onclick={() => sortBy("grey_nits")}>Grey{sortKey === "grey_nits" ? (sortUp ? " ↑" : " ↓") : ""}</button>
         <span>Checks</span>
@@ -432,6 +438,9 @@
             {:else}<span class="faint">—</span>{/if}
           </span>
           <span class="num">{r.gray !== null ? fmt(r.gray) : "—"}</span>
+          <span class="num" class:bad={(r.noise?.brightness_p95 ?? 0) > 1.3} title={r.noise ? `noisiest colour ×${fmt(r.noise.brightness_max, 2)}` : ""}
+            >{r.noise ? `×${fmt(r.noise.brightness_p95, 2)}` : "—"}</span
+          >
           <span class="num faint">{r.stock !== null ? fmt(r.stock) : "—"}</span>
           <span class="num">{r.grey_nits !== null ? `${fmt(r.grey_nits, 1)}` : `${fmt(r.check.gray_nits, 1)}*`}</span>
           <span class="checks">
@@ -465,6 +474,15 @@
                 <span class="faint">Start</span> {r.start} · <span class="faint">best preset</span> {fmt(r.best_preset ?? NaN)} ·
                 <span class="faint">p95</span> {fmt(r.p95 ?? NaN)} · <span class="faint">{r.metric}</span>
               </div>
+              {#if r.noise}
+                {@const w = r.noise.worst}
+                <div>
+                  <span class="faint">Brightness noise vs the LUT</span>
+                  {#if r.noise.brightness_median != null}typical ×{fmt(r.noise.brightness_median, 2)} ·{/if} 95% of colours below ×{fmt(r.noise.brightness_p95, 2)} ·
+                  noisiest ×{fmt(r.noise.brightness_max, 2)}{w ? ` (${w.colour}, ${w.stops >= 0 ? "+" : "−"}${Math.abs(w.stops)} stops)` : ""} ·
+                  <span class="faint">colour noise</span> ×{fmt(r.noise.colour_p95, 2)}
+                </div>
+              {/if}
               {#each r.notes as n}<div class="faint">{n}</div>{/each}
             {/if}
           </div>
@@ -472,7 +490,7 @@
       {/each}
     </div>
     <p class="faint small">
-      Lower is closer to the stacked LUTs. Grey is the fitted Display Grey Luminance (* = where 18% gray lands, for unfitted pairs).
+      Lower is closer to the stacked LUTs. Noise is brightness noise against the LUTs': 95% of colours are below it, and ×1 is as noisy. Grey is the fitted Display Grey Luminance (* = where 18% gray lands, for unfitted pairs).
       {#if b?.folder}Reports are kept in {b.folder}.{/if}
     </p>
   {/if}
@@ -717,7 +735,7 @@
   }
   .tr {
     display: grid;
-    grid-template-columns: 28px minmax(0, 2.6fr) 130px 80px 70px 60px 100px;
+    grid-template-columns: 28px minmax(0, 2.6fr) 130px 80px 70px 70px 60px 100px;
     gap: 8px;
     align-items: center;
     padding: 6px 12px;

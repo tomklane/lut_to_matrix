@@ -6,6 +6,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-23
+
+### Added
+- **Noise result on the OpenDRT Match tab** (DECISIONS D58): how noisy the match is compared
+  with the LUT, for brightness and for colour: the typical colour, the level 95% of colours
+  stay below, the noisiest colour and its exposure, and a chart by exposure. Stock OpenDRT is
+  given for reference.
+- Noise in the Batch results (a sortable column, details per LUT, three CSV columns) and in
+  the preset library.
+
+### Changed
+- The noise safety check now says what it tests: 95% of colours stay below ×1.30 the LUT's
+  brightness noise. It was worded "No noisier than the LUT".
+- Batch's time estimate before a run counts film layers and noise caps.
+
 ## [0.19.0] - 2026-12-23
 
 ### Added

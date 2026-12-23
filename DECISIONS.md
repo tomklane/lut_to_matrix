@@ -1104,3 +1104,14 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - TPS3D stays as an extra pass on top (`tps3d`, off). The setting was renamed from
   `hue_spline` so that saved 0.18.0 preferences don't keep it on.
 - Parity: the DCTL is identical to the port (4,200 cases, two presets with random layers).
+
+## D58 — The noise result (user request 2026-12-23)
+- The app showed one noise figure in the safety checks. The report now also holds the median,
+  the noisiest colour (exposure, hue name, CIELAB as the LUT shows it), the ratios by stop,
+  and stock OpenDRT's brightness noise. Same measure and grid as D53/D55, so the figures are
+  the ones the noise settings act on.
+- Ratios to the LUT only: absolute noise depends on the camera, exposure and any noise
+  reduction, which the app doesn't know. A high ratio in a very dark colour can be invisible.
+- The preset library and the batch table show the 95th percentile, with the worst in the
+  tooltip or details: the worst is a single colour, often a dark one.
+- Reports saved by older versions lack the new fields and show the figures they have.

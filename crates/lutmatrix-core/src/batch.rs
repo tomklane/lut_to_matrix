@@ -267,14 +267,15 @@ pub fn run(
 pub fn csv(results: &[PairResult]) -> String {
     let mut s = String::from(
         "name,negative,print,gray_nits,check,stock_mean,best_preset_mean,fitted_mean,fitted_p95,fitted_gray,\
-         grey_nits,start,safety_ok,tone_tint,hue_shape,error\n",
+         grey_nits,start,safety_ok,tone_tint,hue_shape,noise_typical,noise_p95,noise_worst,error\n",
     );
     let q = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
     for r in results {
         let m = r.result.as_ref();
+        let noise = m.and_then(|m| m.noise.as_ref());
         let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.3}"));
         s.push_str(&format!(
-            "{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             q(&r.name),
             q(&r.negative),
             q(&r.print),
@@ -290,6 +291,9 @@ pub fn csv(results: &[PairResult]) -> String {
             m.map_or(String::new(), |m| m.safety.ok().to_string()),
             m.map_or(String::new(), |m| if m.config.tone_tint.is_some() { "on" } else { "off" }.to_string()),
             m.map_or(String::new(), |m| if m.config.hue_shape.is_some() { "on" } else { "off" }.to_string()),
+            f(noise.and_then(|n| n.brightness_median)),
+            f(noise.map(|n| n.brightness_p95)),
+            f(noise.map(|n| n.brightness_max)),
             q(r.error.as_deref().unwrap_or("")),
         ));
     }
@@ -343,6 +347,8 @@ mod tests {
         );
         assert!(r.iter().all(|r| r.result.is_none() && r.error.is_none()));
         assert!(csv(&r).lines().count() == 3);
+        let head = csv(&r).lines().next().unwrap().split(',').count();
+        assert_eq!(head, 19);
 
         // Mismatched pairs are skipped (not fitted) unless asked.
         let opts = BatchOptions::default();
