@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lutmatrix_opendrt::{
-    Config, DisplayGamut, Eotf, HueShape, HueSpline, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
+    Config, DisplayGamut, Eotf, HueLayers, HueShape, HueSpline, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -348,7 +348,7 @@ fn lut_match_dctl_matches_port() {
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
     let mut presets = Vec::new();
     for (name, grey, tinted, shaped) in
-        [("LUT Match One", 6.3f32, true, true), ("LUT Match Two", 14.7, false, false), ("LUT Match Three", 9.1, true, false), ("LUT Match Four", 8.0, false, true)]
+        [("LUT Match One", 6.3f32, true, true), ("LUT Match Two", 14.7, false, false), ("LUT Match Three", 9.1, true, false), ("LUT Match Four", 8.0, false, true), ("LUT Match Five", 11.2, true, true)]
     {
         let mut a = LookParams::preset(rng.index(9)).unwrap().to_array();
         for (k, info) in LookParams::info().iter().enumerate() {
@@ -365,6 +365,15 @@ fn lut_match_dctl_matches_port() {
             let a = std::array::from_fn(|_| std::array::from_fn(|_| 0.2 * rng.next() - 0.1));
             hs.spline = Some(HueSpline::new(1.1 + 0.2 * rng.next(), a, &w));
         }
+        // The fourth and fifth have film layers and polynomials.
+        if let (Some(hs), "LUT Match Four" | "LUT Match Five") = (hue_shape.as_mut(), name) {
+            let mut l = HueLayers::default();
+            l.film.a = [0.03 + 0.1 * rng.next(), 0.5 + 10.0 * rng.next()];
+            l.film.m = std::array::from_fn(|_| std::array::from_fn(|_| 0.35 * rng.next() - 0.05));
+            l.poly.c = std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| 0.24 * rng.next() - 0.12)));
+            assert!(l.film.is_valid() && l.poly.prove().is_ok());
+            hs.layers = Some(l);
+        }
         presets.push(LutMatchPreset { name: name.into(), look: LookParams::from_array(&a), grey_nits: grey, source: "test".into(), tone_tint, hue_shape });
     }
     let tints: Vec<ToneTint> = presets.iter().filter_map(|p| p.tone_tint).collect();
@@ -374,7 +383,7 @@ fn lut_match_dctl_matches_port() {
     std::fs::create_dir_all(&dir).unwrap();
     let (exe, _) = build_harness(&cxx, &dir, &dctl);
     let mut cases = Vec::new();
-    for look in 0..13 {
+    for look in 0..14 {
         // Stock tonescales, then two of the presets' own (14 = the first preset's).
         for tonescale in [0, 4, 11, 14, 16] {
             for display_encoding in [0, 4, 5, 6, 9] {
@@ -382,7 +391,7 @@ fn lut_match_dctl_matches_port() {
                     // Tone Tint menu: USE LOOK PRESET, Off, each tint; amount 1 or 0.4.
                     // Hue Shaping menu likewise (USE LOOK PRESET, Off, each shaping; amount 1 or 0.6).
                     for (tt, amt, hs, hs_amt) in
-                        [(0usize, 1.0f32, 0usize, 1.0f32), (1, 1.0, 1, 1.0), (2, 1.0, 2, 1.0), (3, 0.4, 3, 0.6), (0, 1.0, 3, 1.0)]
+                        [(0usize, 1.0f32, 0usize, 1.0f32), (1, 1.0, 1, 1.0), (2, 1.0, 2, 1.0), (3, 0.4, 3, 0.6), (0, 1.0, 3, 1.0), (1, 1.0, 4, 0.35)]
                     {
                         let p = Presets { look, tonescale, display_encoding, ..Presets::default() };
                         let mut case = preset_case(String::new(), Presets { look: 0, tonescale: 0, ..p }, |_| {});
@@ -451,6 +460,12 @@ fn lut_match_dctl_matches_port() {
     let curves = OpenDrt::new(&four);
     let moved = input_set(&four).iter().filter(|i| full.apply(**i) != curves.apply(**i)).count();
     assert!(moved > 100, "spline: {moved}");
+    let mut five = presets[4].config(&p, 10.0).unwrap();
+    let full = OpenDrt::new(&five);
+    five.hue_shape.as_mut().unwrap().layers = None;
+    let curves = OpenDrt::new(&five);
+    let moved = input_set(&five).iter().filter(|i| full.apply(**i) != curves.apply(**i)).count();
+    assert!(moved > 100, "layers: {moved}");
 }
 
 #[derive(Serialize, Deserialize)]

@@ -138,6 +138,10 @@
   );
   const tintOn = $derived(!!m?.config.tone_tint);
   const shapeOn = $derived(!!m?.config.hue_shape);
+  const shapeParts = $derived([
+    ...(m?.config.hue_shape?.layers ? ["Film Layers"] : []),
+    ...(m?.config.hue_shape?.spline ? ["TPS3D"] : []),
+  ]);
 
   const bars = $derived(
     m
@@ -148,7 +152,7 @@
             label: "Fitted",
             sub: `grey ${fmt(m.config.grey_nits)} nits${m.frozen.length ? ` · frozen: ${m.frozen.join(", ")}` : ""}${
               tintOn ? " · with Tone Tint" : ""
-            }${shapeOn ? (m?.config.hue_shape?.spline ? " · with Hue Shaping (TPS3D)" : " · with Hue Shaping") : ""}`,
+            }${shapeOn ? ` · with Hue Shaping${shapeParts.length ? ` (${shapeParts.join(", ")})` : ""}` : ""}`,
             s: m.fitted,
           },
         ]
@@ -224,9 +228,15 @@
       {#if app.match.hue_shape}
         <div class="row">
           <div class="label">
-            TPS3D<div class="sub">Second pass of Hue Shaping: follows hue warping that changes with exposure and saturation. Checked for folds, sharp edges and noise; weakened or left out if it would add any</div>
+            Film Layers<div class="sub">Follows hue warping that changes with exposure and saturation, as a print film's dyes do. Light on the GPU, and proven never to fold colours</div>
           </div>
-          <div class="value"><Toggle bind:checked={app.match.hue_spline} label="TPS3D" /></div>
+          <div class="value"><Toggle bind:checked={app.match.hue_layers} label="Film Layers" /></div>
+        </div>
+        <div class="row">
+          <div class="label">
+            TPS3D<div class="sub">Extra pass on top for a closer match. Heavy on the GPU; try it only when the match isn't close enough. Folds are checked for by scanning, not proven absent</div>
+          </div>
+          <div class="value"><Toggle bind:checked={app.match.tps3d} label="TPS3D" /></div>
         </div>
       {/if}
       <div class="row">

@@ -1050,3 +1050,57 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   2.2° vs 5.8°. Sharpest transition 0.160 (stock 0.150, the LUT itself 0.41). With each of
   the 13 stock tonescales on the fitted look: no more folds than without the spline.
 - Parity: the DCTL is identical to the port (3250 cases, one preset with a random spline).
+
+## D57 — Film layers and proven polynomials replace TPS3D as the default (user request 2026-12-23)
+- "The TPS3D is a fallback and uses a lot of compute, so we want to avoid it … and stick to
+  the other mathematical methods", artifact-free, with proof where possible.
+- **Film layers** (`film.rs`), on linear DaVinci Wide Gamut before OpenDRT's rendering space
+  desaturation: two of `x → a·sinh(M·asinh(x/a))`, rows of M summing to 1. asinh, a matrix
+  with det > 0 and sinh are each one-to-one and keep orientation; equal channels stay equal
+  and unchanged. So no folds and no change to neutrals, whatever the fit chooses. The Amount
+  scales M's departure from identity; its determinant is quadratic in the amount and its
+  minimum over 0…1 is computed exactly (≥ 0.05 required). asinh/sinh use series near 0:
+  the closed forms lose digits in f32.
+- **Polynomials** (`poly.rs`), after the Fourier curves: Δu, Δv, Δlog2 tsn from the
+  monomials X, Y, X², XY, Y² of the opponent plane squeezed into a disc, times seven cubic
+  B-splines in tanh-squeezed exposure. 105 numbers. They vanish at neutral.
+- **Proof** (`HuePoly::prove`): X, Y and z live in a bounded box where the Jacobian
+  determinant is a polynomial expression, so interval arithmetic bounds it from below over
+  a whole box (from the values, and from the centre and the range of the slopes); boxes are
+  split until every bound is positive (70,000 for the print LUT's fit, 0.4 s). The amount is minimised over
+  exactly (a cubic in it). Checked by tests against differences, a random search and 20,000
+  random boxes, and on real fits by a separate Python calculation (6 million points).
+  An early fit had a fold at +7 stops, outside the ±6-stop scan; the proof found it. The
+  fit refuses unproven polynomials and the DCTL writer proves them again. The proof is of
+  these stages in real arithmetic. OpenDRT's own stages after them are, as before, checked
+  by scanning (117,000 colours).
+- **Fit** (`hue_layers.rs`): from the finished ordinary fit, one Levenberg–Marquardt over
+  the look values (not tonescale, creative white, gray), curves, layers and polynomials
+  (about 200 unknowns). The look has to move with them: with the look fixed the prototype
+  reached 1.51 held out instead of 1.07. Slopes by the polynomials are exact (they are
+  linear in the shift); penalties only cost slopes where active. Two starts for the layers'
+  turning points (±4, ±2 stops); the closer after the first round is carried on.
+- **Penalties:** as D56, plus folds at Amount 0 and with each of the 13 stock tonescales (a
+  fit without this had up to 40 folds on six of them), sharpness and reversals of the look
+  alone, and the polynomials' volume ≥ 0.25 on a grid of the whole domain.
+- **Look alone** (Hue Shaping Off) is held to the LUT at weight 0.1. At 0.2 it stays at
+  4.19 held out (4.05 for the ordinary fit) but the match drops from 1.03 to 1.19.
+- **Acceptance:** proof, lower error, folds at five amounts and 13 tonescales, sharpness ≤
+  stock + 10 %, reversals, noise cap: none worse than the ordinary fit's. If the last round
+  fails, the closest earlier round that passes; else a step back towards the ordinary fit;
+  else the ordinary fit, with a note.
+- **Print LUT** (as D56; app's ΔE2000 / brightness noise 95th percentile / worst): Balanced
+  0.89 / 1.09× / 1.24×; Quieter 0.94 / 1.07× / 1.29×; cap 1.2: 1.16 / 1.03× / 1.15×; 1.1:
+  1.12 / 1.02× / 1.09×; 1.0: 1.85 / 0.95× / 1.00×. On these samples (mostly −4…+3 stops)
+  TPS3D is a little closer (0.78, 0.87, 0.92, 1.08, 1.52); on the wider held-out set the
+  layers are (1.04 / 1.8° against 1.24 / 2.2°), most of it above +3 stops. Sharpest
+  transition 0.149 (stock 0.150). Folds: 0 at every amount and tonescale.
+- **Cost:** about 350 operations and 20 roots, logs and exponentials a pixel, against about
+  4,000 and 256 for TPS3D. In the f32 port on a CPU: 250 against 450 ns. Not measured on a
+  GPU. Tables: 476 bytes a preset (TPS3D 808).
+- **Also tried:** changing one property at a time (hue, then chroma, then level): one-to-one
+  by construction, 1.31. Film layers alone 1.66; three layers with polynomials 1.16; degree
+  3: 1.05.
+- TPS3D stays as an extra pass on top (`tps3d`, off). The setting was renamed from
+  `hue_spline` so that saved 0.18.0 preferences don't keep it on.
+- Parity: the DCTL is identical to the port (4,200 cases, two presets with random layers).

@@ -6,6 +6,32 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-23
+
+### Added
+- **Film Layers in Hue Shaping** (DECISIONS D57), on by default: two layers that mix colour
+  channels as a print film's dyes do, then low-order polynomials over exposure. They follow
+  hue warping that changes with exposure and saturation, as TPS3D did in 0.18.0, with about
+  a tenth of its arithmetic per pixel. On a print LUT, held-out colours from −3.5 to +6.5
+  stops: mean ΔE2000 1.04 (TPS3D 1.24, neither 2.80), mean hue error 1.8° (2.2°, 5.8°).
+- The new stages can't fold colours, by proof instead of by scanning: over every colour,
+  exposure and Hue Shaping Amount. The DCTL writer repeats the proof and refuses a preset
+  that fails it.
+- The fit also holds folds to none with each of the 13 stock tonescales, not only the
+  preset's own.
+- App: a Film Layers toggle. CLI: `--no-layers`.
+
+### Changed
+- **TPS3D is off by default**, as an extra pass on top (app toggle, `--tps`; was on, with
+  `--no-tps`). With both, the print LUT's mean ΔE2000 falls further.
+- The look parameters are refitted together with the new stages, so with the Hue Shaping
+  menu at Off (or its amount low) such a preset follows its LUT less closely than before
+  (5.2 against 4.1 on that LUT, held out).
+- Fits take about twice as long (about 110 s on two cores for that LUT; 4–6 minutes with a
+  noise cap). Presets fitted before this version are unchanged until refitted.
+- One DCTL's limit on Hue Shaping is now total table size: 128 presets with film layers, 73
+  with TPS3D alone, 46 with both.
+
 ## [0.18.0] - 2026-12-23
 
 ### Added

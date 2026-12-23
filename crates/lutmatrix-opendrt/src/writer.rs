@@ -13,7 +13,9 @@
 //! Amount slider, applied to the RGB ratios. The stock presets are untouched.
 
 use crate::params::{Config, Kind, LookParams, Presets, ToneParams, ToneTint, ADDED_DISPLAY_ENCODINGS, TONE_TINT_LO, TONE_TINT_POINTS};
-use crate::shape::{HueShape, HUE_SHAPE_BLEND_P, HUE_SHAPE_C0, HUE_SHAPE_MID, HUE_SHAPE_NC};
+use crate::film::{ASINH_SERIES, DWG_TO_P3D65, FILM_HOLD, FILM_LAYERS, P3D65_TO_DWG, SINH_SERIES};
+use crate::poly::{Unproven, POLY_LEVELS, POLY_P, POLY_RADIUS, POLY_TERMS};
+use crate::shape::{HueLayers, HueShape, HUE_SHAPE_BLEND_P, HUE_SHAPE_C0, HUE_SHAPE_MID, HUE_SHAPE_NC};
 use crate::spline::{HueSpline, HUE_SPLINE_CENTRES, HUE_SPLINE_E2, HUE_SPLINE_N, HUE_SPLINE_PER_STOP, HUE_SPLINE_STEPS, HUE_SPLINE_STOPS};
 use crate::transform::{MATRIX_BRADFORD, MATRIX_BRADFORD_INV};
 use crate::M3;
@@ -99,13 +101,24 @@ pub enum WriteError {
     Source(&'static str),
     #[error("{0} is not finite in preset '{1}'")]
     NotFinite(&'static str, String),
-    #[error("{0} presets with TPS3D hue shaping, but one DCTL has room for {MAX_SPLINES}; untick some, or build two DCTLs")]
-    TooManySplines(usize),
+    #[error("these presets' Hue Shaping needs {} KB of tables, but one DCTL has room for {} KB; untick some, or build two DCTLs", .0.div_ceil(1000), MAX_TABLE_BYTES / 1000)]
+    TooMuchShaping(usize),
+    #[error("the Hue Shaping of preset '{0}' {1}, so it isn't written; fit that preset again")]
+    Folds(String, Unproven),
 }
 
-/// Presets with a Hue Shaping spline one DCTL can hold: CUDA and OpenCL give a program
-/// 64 KB of constant memory; each spline takes 808 bytes, the shared points 1.5 KB.
-pub const MAX_SPLINES: usize = 72;
+/// Constant memory for Hue Shaping's tables: CUDA and OpenCL give a program 64 KB in all.
+pub const MAX_TABLE_BYTES: usize = 61_000;
+/// Floats of a film-and-polynomial table.
+const LAYERS_N: usize = FILM_LAYERS * 7 + 3 * POLY_LEVELS * POLY_TERMS;
+
+/// Bytes of constant memory the shapings take: 476 a preset for the film layers and
+/// polynomials, 808 for a TPS3D spline, and 1.5 KB for the splines' shared points.
+fn table_bytes(shapes: &[HueShape]) -> usize {
+    let layers = shapes.iter().filter(|s| s.layers.is_some()).count();
+    let splines = shapes.iter().filter(|s| s.spline.is_some()).count();
+    4 * (LAYERS_N * layers + splines * (10 + 3 * HUE_SPLINE_N / 2) + if splines > 0 { 3 * HUE_SPLINE_N } else { 0 })
+}
 
 /// Menu-safe name: ASCII letters, digits, space and `_-.+/&#` only (commas and braces
 /// would break `DEFINE_UI_PARAMS`).
@@ -209,6 +222,7 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
         "creative white presets",
     )?;
     src = add_tone_tint_functions(src, &presets.iter().filter_map(|p| p.tone_tint).collect::<Vec<_>>())?;
+    prove_all(presets, &clean)?;
     src = add_hue_shape_functions(src, &presets.iter().filter_map(|p| p.hue_shape).collect::<Vec<_>>())?;
 
     // Modification notice (GPLv3 §5a).
@@ -217,7 +231,7 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
         &src,
         "  License: GPLv3\n  -------------------------------------------------*/",
         &format!(
-            "  License: GPLv3\n  -------------------------------------------------\n\n  MODIFIED by LUT Matrix {} (https://github.com/tomklane/lut_to_matrix): added\n  'LUT Match' look presets fitted to specific LUTs, a per-preset Display Grey\n  Luminance scale (lg_scale), applied only with Tonescale Preset = USE LOOK PRESET,\n  each preset's tonescale (with its lg_scale) in the Tonescale Preset menu,\n  a Tone Tint (a level-dependent white balance after Creative White, with its own\n  menu and amount), Hue Shaping (per-hue chroma, hue and brightness on the RGB\n  ratios, with its own menu and amount) and a 'DCI - 2.6 Power / P3-D65' Display\n  Encoding Preset.\n  Original presets unchanged. Distributed under GPLv3.{}\n  -------------------------------------------------*/",
+            "  License: GPLv3\n  -------------------------------------------------\n\n  MODIFIED by LUT Matrix {} (https://github.com/tomklane/lut_to_matrix): added\n  'LUT Match' look presets fitted to specific LUTs, a per-preset Display Grey\n  Luminance scale (lg_scale), applied only with Tonescale Preset = USE LOOK PRESET,\n  each preset's tonescale (with its lg_scale) in the Tonescale Preset menu,\n  a Tone Tint (a level-dependent white balance after Creative White, with its own\n  menu and amount), Hue Shaping (film layers, and chroma, hue and brightness\n  by hue and exposure on the RGB ratios, with its own menu and amount) and a 'DCI - 2.6 Power / P3-D65' Display\n  Encoding Preset.\n  Original presets unchanged. Distributed under GPLv3.{}\n  -------------------------------------------------*/",
             env!("CARGO_PKG_VERSION"),
             if note.is_empty() { String::new() } else { format!("\n  {note}") }
         ),
@@ -316,6 +330,25 @@ pub fn lut_match_dctl(presets: &[LutMatchPreset], note: &str) -> Result<String, 
     Ok(src)
 }
 
+/// Proves every preset's polynomials free of folds, in parallel (a fraction of a second each).
+fn prove_all(presets: &[LutMatchPreset], names: &[String]) -> Result<(), WriteError> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Result<(), WriteError>> = std::thread::scope(|s| {
+        let work = || {
+            while let Some(i) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|i| *i < presets.len()) {
+                if let Some(l) = presets[i].hue_shape.and_then(|h| h.layers) {
+                    l.poly.prove().map_err(|e| WriteError::Folds(names[i].clone(), e))?;
+                }
+            }
+            Ok(())
+        };
+        let jobs: Vec<_> = (0..threads.min(presets.len())).map(|_| s.spawn(work)).collect();
+        jobs.into_iter().map(|j| j.join().expect("the proof doesn't panic")).collect()
+    });
+    results.into_iter().collect()
+}
+
 fn matrix_define(name: &str, m: &M3) -> String {
     let row = |r: &[f32; 3]| format!("make_float3({}, {}, {})", lit(r[0]), lit(r[1]), lit(r[2]));
     format!("#define {name} make_float3x3({}, {}, {})\n", row(&m[0]), row(&m[1]), row(&m[2]))
@@ -402,7 +435,7 @@ fn add_tone_tint_functions(src: String, tints: &[ToneTint]) -> Result<String, Wr
 
 /// The Hue Shaping functions (mirroring [`HueShape::apply`] operation for operation), the
 /// coefficient tables, and the call right after the RGB ratios are taken.
-fn add_hue_shape_functions(src: String, shapes: &[HueShape]) -> Result<String, WriteError> {
+fn add_hue_shape_functions(mut src: String, shapes: &[HueShape]) -> Result<String, WriteError> {
     let mut f = String::new();
     f.push_str("/* Hue Shaping (added by LUT Matrix): per-hue chroma, hue and brightness on the RGB ratios, faded out\n");
     f.push_str("   towards neutral. Each table holds (S, H, L) Fourier coefficients a0, a1, b1, a2, b2, a3, b3 for\n");
@@ -459,27 +492,124 @@ fn add_hue_shape_functions(src: String, shapes: &[HueShape]) -> Result<String, W
     f.push_str("  return _exp2f(w*w*fs.z);\n}\n\n");
 
     let splines: Vec<(usize, HueSpline)> = shapes.iter().enumerate().filter_map(|(k, s)| s.spline.map(|sp| (k, sp))).collect();
-    if splines.len() > MAX_SPLINES {
-        return Err(WriteError::TooManySplines(splines.len()));
+    let layers: Vec<(usize, HueLayers)> = shapes.iter().enumerate().filter_map(|(k, s)| s.layers.map(|l| (k, l))).collect();
+    if table_bytes(shapes) > MAX_TABLE_BYTES {
+        return Err(WriteError::TooMuchShaping(table_bytes(shapes)));
+    }
+    if !layers.is_empty() {
+        f.push_str(&hue_layer_functions(&layers));
     }
     if !splines.is_empty() {
         f.push_str(&hue_spline_functions(&splines));
     }
 
-    let at = "/* Tone Tint (added by LUT Matrix)";
-    let mut src = replace_once(&src, at, &format!("{f}{at}"), "tone tint functions")?;
+    let film_call = "  rgb = vdot(in_to_xyz, rgb);\n  rgb = vdot(matrix_xyz_to_p3d65, rgb);\n";
+    if !layers.is_empty() {
+        src = replace_once(
+            &src,
+            film_call,
+            &format!("{film_call}\n  // Hue Shaping's film layers (added by LUT Matrix)\n  int hsl = hue_layer_index(hs);\n  if (hsl >= 0) rgb = film_layers(rgb, hsl, _hs_amt);\n"),
+            "rendering space conversion",
+        )?;
+    }
+    let poly_call = if layers.is_empty() {
+        ""
+    } else {
+        "    if (hsl >= 0) {\n      float3 hs_p = hue_poly(rgb, tsn, hsl, _hs_amt);\n      rgb = hue_move(rgb, hs_p.x, hs_p.y);\n      hs_l = hs_l*_exp2f(hs_p.z);\n      tsn = hs_tsn*hs_l;\n    }\n"
+    };
+    let move_fn = if layers.is_empty() && splines.is_empty() { "" } else { HUE_MOVE };
+    f.push_str(move_fn);
     let spline_call = if splines.is_empty() {
         ""
     } else {
-        "    int hsp = hue_spline_index(hs);\n    if (hsp >= 0) {\n      float3 hs_d = hue_spline(rgb, tsn, hsp, _hs_amt);\n      rgb = hue_spline_move(rgb, hs_d.x, hs_d.y);\n      hs_l = hs_l*_exp2f(hs_d.z);\n      tsn = hs_tsn*hs_l;\n    }\n"
+        "    int hsp = hue_spline_index(hs);\n    if (hsp >= 0) {\n      float3 hs_d = hue_spline(rgb, tsn, hsp, _hs_amt);\n      rgb = hue_move(rgb, hs_d.x, hs_d.y);\n      hs_l = hs_l*_exp2f(hs_d.z);\n      tsn = hs_tsn*hs_l;\n    }\n"
     };
+    let at = "/* Tone Tint (added by LUT Matrix)";
+    src = replace_once(&src, at, &format!("{f}{at}"), "tone tint functions")?;
     src = replace_once(
         &src,
         "  rgb = sdivf3f(rgb, tsn);\n",
-        &format!("  rgb = sdivf3f(rgb, tsn);\n\n  // Hue Shaping (added by LUT Matrix)\n  if (hs >= 0) {{\n    float hs_tsn = tsn;\n    float hs_l = hue_shape_lum(rgb, tsn, hs, _hs_amt);\n    rgb = hue_shape(rgb, tsn, hs, _hs_amt);\n    tsn = hs_tsn*hs_l;\n{spline_call}  }}\n"),
+        &format!("  rgb = sdivf3f(rgb, tsn);\n\n  // Hue Shaping (added by LUT Matrix)\n  if (hs >= 0) {{\n    float hs_tsn = tsn;\n    float hs_l = hue_shape_lum(rgb, tsn, hs, _hs_amt);\n    rgb = hue_shape(rgb, tsn, hs, _hs_amt);\n    tsn = hs_tsn*hs_l;\n{poly_call}{spline_call}  }}\n"),
         "rgb ratios",
     )?;
     Ok(src)
+}
+
+/// Mirrors `spline::move_ratios`.
+const HUE_MOVE: &str = "// RGB ratios with the opponent coordinates moved, the mean kept.
+__DEVICE__ float3 hue_move(float3 rgb, float du, float dv) {
+  float u = rgb.x - rgb.z + du;
+  float v = rgb.y - (rgb.x + rgb.z)/2.0f + dv;
+  float m = (rgb.x + rgb.y + rgb.z)/3.0f;
+  float g = m + 2.0f*v/3.0f;
+  float rb = 3.0f*m - g;
+  return make_float3((rb + u)/2.0f, g, (rb - u)/2.0f);
+}
+
+";
+
+/// Hue Shaping's film layers and polynomials (mirroring [`crate::film::FilmLayers::apply`]
+/// and [`crate::poly::HuePoly::shift`] operation for operation) and their table.
+/// `layers`: (Hue Shaping table index, layers).
+fn hue_layer_functions(layers: &[(usize, HueLayers)]) -> String {
+    let mut f = String::new();
+    f.push_str("/* Hue Shaping, film layers and polynomials (added by LUT Matrix). Film layers mix the DaVinci Wide\n");
+    f.push_str("   Gamut channels in an asinh scale, as a print film's dyes do, before OpenDRT's own colour work;\n");
+    f.push_str("   the polynomials move the shaped ratios and level by hue, saturation and exposure. Neutrals never\n");
+    f.push_str("   move, and LUT Matrix proved that no colours change order. HSL_C, per preset: each layer's turning\n");
+    f.push_str("   point and six mixing amounts, then the polynomials (level by level; x, y, x2, xy, y2; red-blue,\n   green, log2 level). */\n");
+    let c: Vec<String> = layers
+        .iter()
+        .flat_map(|(_, l)| {
+            let film = l.film.a.into_iter().zip(l.film.m).flat_map(|(a, m)| std::iter::once(a).chain(m));
+            film.chain(l.poly.c.into_iter().flatten().flatten()).collect::<Vec<_>>()
+        })
+        .map(lit)
+        .collect();
+    let rows: Vec<String> = c.chunks(15).map(|c| format!("  {}", c.join(", "))).collect();
+    f.push_str(&format!("__CONSTANT__ float HSL_C[{}] = {{\n{}\n}};\n", LAYERS_N * layers.len(), rows.join(",\n")));
+    f.push_str(&matrix_define("matrix_p3d65_to_dwg", &P3D65_TO_DWG));
+    f.push_str(&matrix_define("matrix_dwg_to_p3d65", &DWG_TO_P3D65));
+    f.push_str("\n// Table of a Hue Shaping menu entry (-1: none).\n__DEVICE__ int hue_layer_index(int hs) {\n");
+    for (i, (k, _)) in layers.iter().enumerate() {
+        f.push_str(&format!("  if (hs=={k}) return {i};\n"));
+    }
+    f.push_str("  return -1;\n}\n\n");
+    f.push_str("// asinh and sinh, by series near 0 where the closed forms lose digits.\n__DEVICE__ float film_asinh(float x) {\n  float u = _fmaxf(x, -x);\n");
+    f.push_str(&format!("  if (u < {}) {{\n    float s = x*x;\n", lit(ASINH_SERIES)));
+    f.push_str(&format!(
+        "    return x*(1.0f + s*({} + s*(0.075f + s*({} + s*{}))));\n  }}\n",
+        lit(-0.166_666_67),
+        lit(-0.044_642_86),
+        lit(0.030_381_944)
+    ));
+    f.push_str("  float r = _logf(u + _sqrtf(u*u + 1.0f));\n  return x < 0.0f ? -r : r;\n}\n\n");
+    f.push_str("__DEVICE__ float film_sinh(float y) {\n  float u = _fmaxf(y, -y);\n");
+    f.push_str(&format!("  if (u < {}) {{\n    float s = y*y;\n", lit(SINH_SERIES)));
+    f.push_str(&format!("    return y*(1.0f + s*({} + s*({} + s*{})));\n  }}\n", lit(0.166_666_67), lit(0.008_333_334), lit(0.000_198_412_7)));
+    f.push_str("  float e = _expf(y);\n  return 0.5f*(e - 1.0f/e);\n}\n\n");
+    f.push_str("// One mixed channel back to linear.\n__DEVICE__ float film_back(float v, float a) {\n");
+    f.push_str(&format!("  return a*film_sinh(_fminf(_fmaxf(v, {}), {}));\n}}\n\n", lit(-FILM_HOLD), lit(FILM_HOLD)));
+    f.push_str("__DEVICE__ float3 film_layers(float3 rgb, int k, float amt) {\n  float3 d = vdot(matrix_p3d65_to_dwg, rgb);\n");
+    f.push_str(&format!("  for (int i = 0; i < {FILM_LAYERS}; i++) {{\n    int o = {LAYERS_N}*k + 7*i;\n    float a = HSL_C[o];\n"));
+    f.push_str("    float x = film_asinh(d.x/a);\n    float y = film_asinh(d.y/a);\n    float z = film_asinh(d.z/a);\n");
+    f.push_str("    d.x = film_back(x + amt*(HSL_C[o + 1]*(y - x) + HSL_C[o + 2]*(z - x)), a);\n");
+    f.push_str("    d.y = film_back(y + amt*(HSL_C[o + 3]*(x - y) + HSL_C[o + 4]*(z - y)), a);\n");
+    f.push_str("    d.z = film_back(z + amt*(HSL_C[o + 5]*(x - z) + HSL_C[o + 6]*(y - z)), a);\n  }\n  return vdot(matrix_dwg_to_p3d65, d);\n}\n\n");
+    f.push_str("// The polynomials' shift (red-blue, green, log2 level).\n__DEVICE__ float3 hue_poly(float3 rgb, float tsn, int k, float amt) {\n");
+    f.push_str(&format!("  float x = (rgb.x - rgb.z)/{r};\n  float y = (rgb.y - (rgb.x + rgb.z)/2.0f)/{r};\n", r = lit(POLY_RADIUS)));
+    f.push_str("  float q = 1.0f/_sqrtf(1.0f + x*x + y*y);\n  x = x*q;\n  y = y*q;\n");
+    f.push_str(&format!("  float z = 5.0f - 4.0f/(1.0f + _powf(_fmaxf(tsn, 1e-10f)/{}, {}));\n", lit(HUE_SHAPE_MID), lit(POLY_P)));
+    f.push_str("  int l = z < 2.0f ? 1 : (z < 3.0f ? 2 : (z < 4.0f ? 3 : 4));\n  float t = z - (float)l;\n  float s = 1.0f - t;\n  float w[4];\n");
+    f.push_str("  w[0] = s*s*s/6.0f;\n  w[1] = 2.0f/3.0f - t*t + t*t*t/2.0f;\n  w[2] = 2.0f/3.0f - s*s + s*s*s/2.0f;\n  w[3] = t*t*t/6.0f;\n");
+    f.push_str("  float xx = x*x;\n  float xy = x*y;\n  float yy = y*y;\n  float3 r = make_float3(0.0f, 0.0f, 0.0f);\n  for (int i = 0; i < 4; i++) {\n");
+    f.push_str(&format!("    int o = {LAYERS_N}*k + {} + {}*(l - 1 + i);\n", 7 * FILM_LAYERS, 3 * POLY_TERMS));
+    for (j, a) in ["x", "y", "z"].iter().enumerate() {
+        let c = |i: usize| if 3 * i + j == 0 { "HSL_C[o]".to_string() } else { format!("HSL_C[o + {}]", 3 * i + j) };
+        f.push_str(&format!("    r.{a} += w[i]*({}*x + {}*y + {}*xx + {}*xy + {}*yy);\n", c(0), c(1), c(2), c(3), c(4)));
+    }
+    f.push_str("  }\n  return r*amt;\n}\n\n");
+    f
 }
 
 /// Hue Shaping's TPS3D part (mirroring [`HueSpline::shift`]): the shared control points,
@@ -539,9 +669,6 @@ fn hue_spline_functions(splines: &[(usize, HueSpline)]) -> String {
         f.push_str(&format!("  r.{a} = (HSP_P[o + {}]*x + HSP_P[o + {}]*y + HSP_P[o + {}]*f{a})*amt;\n", 1 + k, 4 + k, 7 + k));
     }
     f.push_str("  return r;\n}\n\n");
-    f.push_str("// RGB ratios with the opponent coordinates moved, the mean kept.\n__DEVICE__ float3 hue_spline_move(float3 rgb, float du, float dv) {\n");
-    f.push_str("  float u = rgb.x - rgb.z + du;\n  float v = rgb.y - (rgb.x + rgb.z)/2.0f + dv;\n  float m = (rgb.x + rgb.y + rgb.z)/3.0f;\n");
-    f.push_str("  float g = m + 2.0f*v/3.0f;\n  float rb = 3.0f*m - g;\n  return make_float3((rb + u)/2.0f, g, (rb - u)/2.0f);\n}\n\n");
     f
 }
 
@@ -664,11 +791,44 @@ mod tests {
         assert!(d.contains("__CONSTANT__ int HSP_W[192] = {"));
         assert!(d.contains("  if (hs==1) return 0;\n  return -1;"), "the second Hue Shaping table has the first spline");
         assert!(!lut_match_dctl(&[curves], "").unwrap().contains("HSP_"), "no tables without a spline");
-        let many: Vec<_> = (0..=MAX_SPLINES).map(|i| with(&format!("P{i}"))).collect();
-        assert!(lut_match_dctl(&many[..MAX_SPLINES], "").is_ok());
-        assert!(matches!(lut_match_dctl(&many, ""), Err(WriteError::TooManySplines(73))));
         // Constant memory: shared points + per preset 10 floats and 192 ints, under 64 KB.
-        const { assert!(4 * (3 * HUE_SPLINE_N + MAX_SPLINES * (10 + 192)) < 61_000) };
+        let many: Vec<_> = (0..74).map(|i| with(&format!("P{i}"))).collect();
+        assert!(lut_match_dctl(&many[..73], "").is_ok());
+        assert!(matches!(lut_match_dctl(&many, ""), Err(WriteError::TooMuchShaping(61_328))));
+        // Film layers and polynomials share the room.
+        let layers = LutMatchPreset { hue_shape: Some(HueShape { layers: Some(HueLayers::default()), ..HueShape::default() }), ..preset("L") };
+        let mut many = many;
+        many[73] = layers.clone();
+        assert!(lut_match_dctl(&many, "").is_ok());
+        many.push(layers);
+        assert!(matches!(lut_match_dctl(&many, ""), Err(WriteError::TooMuchShaping(61_472))));
+    }
+
+    fn table_bytes_of(p: &[LutMatchPreset]) -> usize {
+        table_bytes(&p.iter().filter_map(|p| p.hue_shape).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn writes_film_layers_and_polynomials() {
+        let mut l = HueLayers::default();
+        l.film.m[0][0] = 0.25;
+        l.poly.c[6][4] = [0.1, 0.0, -0.05];
+        let with = |l| LutMatchPreset { hue_shape: Some(HueShape { layers: Some(l), ..HueShape::default() }), ..preset("Layers") };
+        let curves = LutMatchPreset { hue_shape: Some(HueShape::default()), ..preset("Curves") };
+        let d = lut_match_dctl(&[curves.clone(), with(l)], "").unwrap();
+        assert!(d.contains("__CONSTANT__ float HSL_C[119] = {\n  0.045f, 0.25f, 0.0f,"));
+        assert!(d.contains("0.1f, 0.0f, -0.05f\n};"));
+        assert!(d.contains("  if (hs==1) return 0;\n  return -1;"), "the second Hue Shaping table has the first layers");
+        assert!(d.find("rgb = film_layers(rgb, hsl, _hs_amt);").unwrap() < d.find("Rendering Space:").unwrap_or(usize::MAX));
+        assert!(!lut_match_dctl(&[curves], "").unwrap().contains("HSL_"), "no tables without layers");
+        assert_eq!(table_bytes_of(&[with(l)]), 476);
+        // Folding polynomials and film layers are refused.
+        let mut bad = l;
+        bad.poly.c = [[[-3.0; 3]; POLY_TERMS]; POLY_LEVELS];
+        assert!(matches!(lut_match_dctl(&[with(bad)], ""), Err(WriteError::Folds(n, Unproven::Fold { .. })) if n == "Layers"));
+        let mut bad = l;
+        bad.film.m[1] = [0.9, 0.0, 0.9, 0.0, 0.0, 0.0];
+        assert!(lut_match_dctl(&[with(bad)], "").is_err());
     }
 
     #[test]

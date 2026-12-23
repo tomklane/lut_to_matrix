@@ -240,13 +240,21 @@ by smooth curves around the hue circle, faded out towards neutral, for shadows a
 highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
 hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
 Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
-**TPS3D** (on by default, `--no-tps` to skip) is Hue Shaping's second pass: a thin-plate
-spline that follows hue warping changing with exposure and saturation, which curves around
-the hue circle can't. Grays never move. The fit holds it back wherever it would fold
-colours (with any tonescale), make an edge sharper than the stock looks have, darken a
-colour as exposure rises, or add noise; the result is checked again, and weakened or left
-out if anything got worse. It shares the DCTL's Hue Shaping menu and amount slider.
-One DCTL holds up to 72 presets with TPS3D.
+**Film Layers** (on by default, `--no-layers` to skip) follow hue warping that changes with
+exposure and saturation, which curves around the hue circle can't. Two film layers mix the
+colour channels in a scale that is linear in the shadows and logarithmic above, as a print
+film's dyes do; then low-order polynomials, blended smoothly over exposure, move what is
+left. Grays never move. These stages can't fold colours: each film layer is one-to-one by
+construction, and the polynomials are only used once a proof (interval arithmetic over every
+colour, exposure and slider amount, not samples) rules folds out; the DCTL writer runs the
+proof again. The whole OpenDRT is then scanned for folds with every stock tonescale, for
+edges sharper than the stock looks have, for colours that darken as exposure rises, and for
+noise. The look parameters are refitted with them, so a preset with Hue Shaping set to Off
+follows its LUT less closely than one fitted with `--no-hue-shape`.
+**TPS3D** (off by default, `--tps` to add) is a thin-plate spline on top: closer still, but
+heavy to render, and its folds are ruled out by scanning, not by proof. Try it when a match
+isn't close enough. All parts share the DCTL's Hue Shaping menu and amount slider. One DCTL
+holds up to 128 presets with film layers, or 46 with film layers and TPS3D.
 
 The **Noise** setting compares how much camera noise the fit and the LUT each give every
 low-chroma colour (3,000 colours, −6 to +2 stops), and the report shows the result:

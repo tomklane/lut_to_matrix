@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::difference::{Metric, Scorer};
+use crate::hue_layers::{self, LayerFit};
 use crate::hue_spline::{self, SplineFit};
 use crate::gray_axis::{GrayAxis, GrayPoint, VISIBLE_DUV};
 use crate::lut::{Interpolation, Transform};
@@ -74,9 +75,13 @@ pub struct MatchSettings {
     /// Add Hue Shaping (D52): per-hue chroma, hue and brightness on OpenDRT's RGB ratios,
     /// fitted after the look parameters, together with them, on a denser sample set.
     pub hue_shape: bool,
-    /// Add Hue Shaping's TPS3D part (D56): a thin-plate spline on the shaped colours, for
-    /// hue warping that changes with exposure and saturation. Needs `hue_shape`.
-    pub hue_spline: bool,
+    /// Add Hue Shaping's film layers and polynomials (D57), for hue warping that changes
+    /// with exposure and saturation: fitted with the look values and the curves, folds
+    /// ruled out by proof. Needs `hue_shape`.
+    pub hue_layers: bool,
+    /// Add Hue Shaping's TPS3D part on top (D56): a thin-plate spline, heavy to render.
+    /// Off by default since 0.19 (named `hue_spline`, and on, in 0.18). Needs `hue_shape`.
+    pub tps3d: bool,
     /// Keep Hue Shaping from adding noise (D53): 0 off; 1 (default) holds the fit's
     /// brightness and colour noise near the LUT's on low-chroma colours from −6 to +3 stops.
     pub hue_shape_noise: f64,
@@ -105,7 +110,8 @@ impl Default for MatchSettings {
             auto_freeze_brilliance: true,
             tone_tint: true,
             hue_shape: true,
-            hue_spline: true,
+            hue_layers: true,
+            tps3d: false,
             hue_shape_noise: 1.0,
             noise_cap: None,
             fold_guard: true,
@@ -1073,8 +1079,39 @@ pub fn match_opendrt(
         cfg = finish(cfg, &frozen, &mut notes);
         safety = safety_checks(&cfg, &ring_space, &output);
     }
+    // Hue Shaping's film layers and polynomials (D57), refitting the look values with them.
+    if settings.hue_layers && cfg.hue_shape.is_some() {
+        let cams: Vec<Vec3> = hue_layers::training(&input, &ring_space, &output).into_iter().filter(|c| in_lut(c)).collect();
+        let targets: Vec<Vec3> = cams.iter().map(|c| target(&input.encode(c))).collect();
+        let layers = LayerFit {
+            cfg,
+            frozen: &frozen,
+            input,
+            ring_space,
+            output,
+            scorer,
+            cams: &cams,
+            targets: &targets,
+            noise_pts: &noise_pts,
+            noise_ref: &noise_ref,
+            cap_pts: &grid_pts,
+            cap_ref: &grid_ref,
+            noise_limit: settings.hue_shape_noise,
+            noise_cap: cap,
+            fold_grid: &fold_grid_pts,
+            stock_roughness: safety.stock_roughness,
+            threads: nthreads,
+        };
+        match layers.fit() {
+            Ok(c) => {
+                cfg = c;
+                safety = safety_checks(&cfg, &ring_space, &output);
+            }
+            Err(e) => notes.push(format!("Hue Shaping without film layers and polynomials: {e}")),
+        }
+    }
     // Hue Shaping's TPS3D part (D56), with everything else fixed.
-    if settings.hue_spline && cfg.hue_shape.is_some() {
+    if settings.tps3d && cfg.hue_shape.is_some() {
         let cams: Vec<Vec3> = hue_spline::training(&input, &ring_space, &output).into_iter().filter(|c| in_lut(c)).collect();
         let targets: Vec<Vec3> = cams.iter().map(|c| target(&input.encode(c))).collect();
         let spline = SplineFit {
@@ -1384,7 +1421,7 @@ mod tests {
             Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let s = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
+        let s = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
         assert_eq!((m.start.look, m.start.tonescale, m.start.creative_white), (2, 9, 2), "{}", m.start.description);
         assert!(m.best_preset.mean < 0.05, "preset itself: {:?}", m.best_preset);
@@ -1411,7 +1448,7 @@ mod tests {
             out.encode(&(Vec3::new(lin.x * t, lin.y * 1.01, lin.z / t).map(|v| v.min(1.0)) * out.peak_nits()))
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let on = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
+        let on = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
         let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { tone_tint: false, ..on.clone() }).unwrap();
         assert!(m.config.tone_tint.is_some() && off.config.tone_tint.is_none());
@@ -1462,7 +1499,7 @@ mod tests {
             let (a, b) = (white(*got), white(known));
             assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.0015, "point {j}: {a:?} vs {b:?}");
         }
-        let s = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
+        let s = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
         assert!(m.fitted.mean < 0.3 && m.fitted.gray_mean < 0.2, "{:?}", m.fitted);
     }
@@ -1519,7 +1556,7 @@ mod tests {
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
         // Without TPS3D, whose own limits would clear the folds too.
-        let on = MatchSettings { max_iterations: 20, starts: 1, auto_freeze_brilliance: false, hue_spline: false, ..MatchSettings::default() };
+        let on = MatchSettings { max_iterations: 20, starts: 1, auto_freeze_brilliance: false, hue_layers: false, ..MatchSettings::default() };
         let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { fold_guard: false, ..on.clone() }).unwrap();
         let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
         eprintln!("off folds {} mean {:.3}; on folds {} mean {:.3}", off.safety.folds, off.fitted.mean, m.safety.folds, m.fitted.mean);
@@ -1545,7 +1582,7 @@ mod tests {
             Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let on = MatchSettings { max_iterations: 30, starts: 1, ..MatchSettings::default() };
+        let on = MatchSettings { max_iterations: 30, starts: 1, hue_layers: false, ..MatchSettings::default() };
         let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { hue_shape: false, ..on.clone() }).unwrap();
         let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
         eprintln!("off {:?}\non {:?}", off.fitted, m.fitted);
@@ -1576,7 +1613,7 @@ mod tests {
             Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let free = MatchSettings { max_iterations: 20, starts: 1, hue_shape: false, ..MatchSettings::default() };
+        let free = MatchSettings { max_iterations: 20, starts: 1, hue_shape: false, hue_layers: false, ..MatchSettings::default() };
         let capped = MatchSettings { noise_cap: Some(1.05), ..free.clone() };
         let a = match_opendrt(&lut, None, input, rec709(), &free).unwrap();
         let b = match_opendrt(&lut, None, input, rec709(), &capped).unwrap();
@@ -1609,8 +1646,8 @@ mod tests {
             Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let on = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
-        let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { hue_spline: false, ..on.clone() }).unwrap();
+        let on = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, tps3d: true, ..MatchSettings::default() };
+        let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { tps3d: false, ..on.clone() }).unwrap();
         let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
         eprintln!("curves {:?}\nTPS3D {:?} {:?}", off.fitted, m.fitted, m.notes);
         assert!(off.config.hue_shape.unwrap().spline.is_none());
@@ -1630,6 +1667,47 @@ mod tests {
             plain.hue_shape.as_mut().unwrap().spline = None;
             let n = |c: &Config| fold_scan(c, &grid, 0.0, 0).len();
             assert!(n(&c) <= n(&plain), "tonescale {t}: {} vs {}", n(&c), n(&plain));
+        }
+    }
+
+    /// A "LUT" made by film layers and polynomials: with them the fit follows it much better
+    /// than the curves alone, without folds at any amount or stock tonescale, and the DCTL
+    /// writer's proof accepts it.
+    #[test]
+    fn hue_layers_follow_a_film_twist() {
+        let mut want = Config::from_presets(&Presets::default()).unwrap();
+        let mut l = lutmatrix_opendrt::HueLayers::default();
+        l.film.m = [[0.2, 0.05, 0.02, 0.12, 0.02, 0.25], [0.05, 0.2, 0.15, 0.0, 0.1, 0.0]];
+        for (k, c) in l.poly.c.iter_mut().enumerate() {
+            let s = (k as f32 - 3.0) / 3.0;
+            c[0] = [0.0, 0.15 * s, 0.05];
+            c[1] = [-0.15 * s, 0.0, 0.0];
+            c[3] = [0.1, -0.05 * s, 0.0];
+        }
+        assert!(l.film.is_valid() && l.poly.prove().is_ok());
+        want.hue_shape = Some(HueShape { layers: Some(l), ..HueShape::default() });
+        let drt = OpenDrt::new(&want);
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let on = MatchSettings { max_iterations: 20, starts: 1, ..MatchSettings::default() };
+        assert!(on.hue_layers && !on.tps3d, "the defaults");
+        let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { hue_layers: false, ..on.clone() }).unwrap();
+        let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
+        eprintln!("curves {:?}\nlayers {:?} {:?} {:?}", off.fitted, m.fitted, m.notes, m.noise);
+        assert!(off.config.hue_shape.unwrap().layers.is_none());
+        let got = m.config.hue_shape.unwrap().layers.unwrap_or_else(|| panic!("{:?}", m.notes));
+        assert!(got.film.is_valid() && got.poly.prove().is_ok());
+        assert!(m.fitted.mean < 0.6 * off.fitted.mean, "{:?} vs {:?}", m.fitted, off.fitted);
+        assert!((m.fitted.gray_mean - off.fitted.gray_mean).abs() < 0.02);
+        assert!(m.safety.ok(), "{:?}", m.safety);
+        // Same tonescale and gray as the fit it started from.
+        assert_eq!((m.config.look.tn_con, m.config.grey_nits), (off.config.look.tn_con, off.config.grey_nits));
+        let grid = fold_scan_grid(&input, &rec709());
+        for amt in [0.0, 0.3, 0.6] {
+            assert_eq!(fold_scan(&Config { hue_shape_amount: amt, ..m.config }, &grid, 0.0, 0).len(), 0, "amount {amt}");
         }
     }
 }

@@ -154,9 +154,12 @@ struct BatchArgs {
     /// See `opendrt fit --no-hue-shape`.
     #[arg(long)]
     no_hue_shape: bool,
-    /// See `opendrt fit --no-tps`.
+    /// See `opendrt fit --no-layers`.
     #[arg(long)]
-    no_tps: bool,
+    no_layers: bool,
+    /// See `opendrt fit --tps`.
+    #[arg(long)]
+    tps: bool,
     /// Keep brilliance at the start preset.
     #[arg(long)]
     freeze_brilliance: bool,
@@ -227,10 +230,14 @@ enum OdrtCmd {
         /// the DCTL); the look parameters alone then follow the LUT's colours.
         #[arg(long)]
         no_hue_shape: bool,
-        /// Leave out Hue Shaping's TPS3D part (hue warping that changes with exposure and
-        /// saturation).
+        /// Leave out Hue Shaping's film layers and polynomials (hue warping that changes with
+        /// exposure and saturation).
         #[arg(long)]
-        no_tps: bool,
+        no_layers: bool,
+        /// Add a TPS3D spline on top of Hue Shaping: heavy to render; for LUTs the rest
+        /// can't follow.
+        #[arg(long)]
+        tps: bool,
         /// How hard Hue Shaping is kept from adding noise: 0 off, 1 default, 2 stricter.
         #[arg(long, default_value_t = 1.0)]
         hue_shape_noise: f64,
@@ -502,8 +509,12 @@ fn print_match(m: &OpenDrtMatch) {
         println!("  {:<15} {}", "Frozen", m.frozen.join(", "));
     }
     println!("  {:<15} {}", "Hue Shaping", match m.config.hue_shape {
-        Some(hs) if hs.spline.is_some() => "on, with TPS3D (its own menu in the DCTL)",
-        Some(_) => "on, without TPS3D (its own menu in the DCTL)",
+        Some(hs) => match (hs.layers.is_some(), hs.spline.is_some()) {
+            (true, false) => "on: curves, film layers, polynomials (its own menu in the DCTL)",
+            (true, true) => "on: curves, film layers, polynomials, TPS3D (its own menu in the DCTL)",
+            (false, true) => "on: curves, TPS3D (its own menu in the DCTL)",
+            (false, false) => "on: curves (its own menu in the DCTL)",
+        },
         None => "off",
     });
     if !m.gray_axis.is_empty() {
@@ -635,7 +646,8 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         auto_freeze_brilliance: !a.freeze_brilliance,
         tone_tint: !a.no_tone_tint,
         hue_shape: !a.no_hue_shape,
-        hue_spline: !a.no_tps,
+        hue_layers: !a.no_layers,
+        tps3d: a.tps,
         ..MatchSettings::default()
     };
     let store = if a.save {
@@ -728,7 +740,8 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             no_auto_freeze,
             no_tone_tint,
             no_hue_shape,
-            no_tps,
+            no_layers,
+            tps,
             hue_shape_noise,
             noise_cap,
             no_fold_guard,
@@ -752,7 +765,8 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 auto_freeze_brilliance: !no_auto_freeze,
                 tone_tint: !no_tone_tint,
                 hue_shape: !no_hue_shape,
-                hue_spline: !no_tps,
+                hue_layers: !no_layers,
+                tps3d: tps,
                 hue_shape_noise,
                 noise_cap,
                 fold_guard: !no_fold_guard,
