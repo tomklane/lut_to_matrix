@@ -14,7 +14,7 @@ use lutmatrix_core::analysis::{analyze_with, Analysis, Reference};
 use lutmatrix_core::batch::{self, BatchOptions, Full, Negative, PairCheck, PairResult, Print};
 use lutmatrix_core::dctl;
 use lutmatrix_core::detect::{detect, Detection};
-use lutmatrix_core::film::{measure_stage, Stage, StageMeasure, StockNames};
+use lutmatrix_core::film::{detect_feed, Feed, FeedKind, measure_stage, Stage, StageMeasure, StockNames};
 use lutmatrix_core::lut::Lut;
 use lutmatrix_core::opendrt_match::{match_opendrt, MatchSettings, NoiseReport, OpenDrtMatch};
 use lutmatrix_core::preset_store::{data_dir, import_file, PresetStore, StoredPreset};
@@ -70,6 +70,8 @@ struct BatchItem {
     include: bool,
     /// What the LUT measured as (D37), whatever stage it is now set to.
     measured: StageMeasure,
+    /// The film log it says it takes, if it is a print (D63).
+    feed: Option<FeedKind>,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -467,6 +469,8 @@ struct BatchItemView {
     include: bool,
     /// What the LUT measured as, and why (D37).
     measured: StageMeasure,
+    /// The film log a print says it takes (None: nothing says).
+    feed: Option<FeedKind>,
     /// The name this LUT would get from the stock names (before a hand-typed name).
     auto_name: String,
     /// Print variant code / flags / revision from the stock-names table (for filtering).
@@ -482,6 +486,8 @@ struct PairSummary {
     negative: String,
     print: String,
     full: bool,
+    /// A print matched on its own: what it was fed.
+    print_input: Option<String>,
     check: PairCheck,
     error: Option<String>,
     metric: Option<String>,
@@ -505,6 +511,7 @@ impl From<&PairResult> for PairSummary {
             negative: r.negative.clone(),
             print: r.print.clone(),
             full: r.full,
+            print_input: r.print_input.clone(),
             check: r.check.clone(),
             error: r.error.clone(),
             metric: m.map(|m| m.metric.label().to_string()),
@@ -585,6 +592,7 @@ fn batch_view(b: &BatchState) -> BatchView {
                     output: i.output,
                     include: i.include,
                     measured: i.measured.clone(),
+                    feed: i.feed,
                     auto_name: auto_name(i.stage, &i.file, &names),
                     variant_word: pn.as_ref().and_then(|p| p.variant.as_ref().and_then(|v| names.variants.get(v).cloned())),
                     variant: pn.as_ref().and_then(|p| p.variant.clone()),
@@ -651,7 +659,8 @@ async fn batch_add(paths: Vec<String>, stage: Option<Stage>, state: State<'_, Ap
         b.next_id += 1;
         let name = auto_name(stage, &file, &names);
         let id = b.next_id;
-        b.items.push(BatchItem { id, stage, path, file, name, name_edited: false, lut, input, output, include: true, measured });
+        let feed = detect_feed(&lut, &path);
+        b.items.push(BatchItem { id, stage, path, file, name, name_edited: false, lut, input, output, include: true, measured, feed });
     }
     dedupe_items(&mut b, &names);
     if !problems.is_empty() {
@@ -747,6 +756,11 @@ struct BatchRunRequest {
     settings: MatchSettings,
     check_only: bool,
     fit_mismatched: bool,
+    /// Prints on their own: the film log for all of them (None: what each LUT says, else Cineon).
+    #[serde(default)]
+    print_feed: Option<FeedKind>,
+    #[serde(default)]
+    cineon_gamut: CineonGamut,
 }
 
 #[derive(Serialize, Clone)]
@@ -775,7 +789,13 @@ async fn batch_run(req: BatchRunRequest, app: AppHandle, state: State<'_, AppSta
             .items
             .iter()
             .filter(|i| i.include && i.stage == Stage::Print)
-            .map(|i| Print { name: i.name.clone(), file: i.file.clone(), lut: (*i.lut).clone(), output: i.output })
+            .map(|i| Print {
+                name: i.name.clone(),
+                file: i.file.clone(),
+                lut: (*i.lut).clone(),
+                output: i.output,
+                feed: Feed { kind: req.print_feed.or(i.feed).unwrap_or_default(), cineon_gamut: req.cineon_gamut },
+            })
             .collect();
         let fulls: Vec<Full> = b
             .items
@@ -783,9 +803,9 @@ async fn batch_run(req: BatchRunRequest, app: AppHandle, state: State<'_, AppSta
             .filter(|i| i.include && i.stage == Stage::Full)
             .map(|i| Full { name: i.name.clone(), file: i.file.clone(), lut: (*i.lut).clone(), input: i.input, output: i.output })
             .collect();
-        let pairs = negatives.len() * prints.len();
-        if pairs == 0 && fulls.is_empty() {
-            return Err("add at least one negative and one print (or a full LUT), and tick them".into());
+        // Negatives alone make nothing to match.
+        if prints.is_empty() && fulls.is_empty() {
+            return Err("add at least one print or full LUT, and tick it".into());
         }
         let folder = if req.check_only {
             None

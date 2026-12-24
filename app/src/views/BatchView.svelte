@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type BatchItem, type PairSummary, type Stage, type StockNames } from "../lib/api";
+  import { api, type BatchItem, type CineonGamut, type FeedKind, type PairSummary, type Stage, type StockNames } from "../lib/api";
   import { app, cameraName, fmt, gamutLabel, transferLabel } from "../lib/state.svelte";
   import { confirmAsk, LUT_FILTER, openFile, openFiles, saveFile } from "../lib/platform";
   import Icon from "../lib/ui/Icon.svelte";
@@ -13,11 +13,26 @@
   const nPrint = $derived(prints.filter((i) => i.include).length);
   const nFull = $derived(fulls.filter((i) => i.include).length);
   const pairs = $derived(nNeg * nPrint);
-  /** Pairs plus full LUTs: what a run matches. */
-  const jobs = $derived(pairs + nFull);
-  const goLabel = $derived(
-    nFull && pairs ? `Match all ${jobs}` : nFull ? `Match ${nFull} LUT${nFull === 1 ? "" : "s"}` : `Match ${pairs} pair${pairs === 1 ? "" : "s"}`,
+  /** No negative ticked: each print is matched on its own. */
+  const alone = $derived(nNeg === 0 ? nPrint : 0);
+  /** Pairs or prints on their own, plus full LUTs: what a run matches. */
+  const jobs = $derived(pairs + alone + nFull);
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const kinds = $derived([pairs && plural(pairs, "pair"), alone && plural(alone, "print"), nFull && plural(nFull, "full LUT")].filter((k) => k) as string[]);
+  const goLabel = $derived(kinds.length > 1 ? `Match all ${jobs}` : `Match ${kinds[0] ?? ""}`);
+
+  const feedWords: Record<FeedKind, string> = { cineon: "Cineon", adx10: "ADX10", film_log: "FilmLog" };
+  const feedOf = (i: BatchItem): FeedKind => app.batchPrintFeed ?? i.feed ?? "cineon";
+  const tickedPrints = $derived(prints.filter((i) => i.include));
+  /** Ticked prints per film log, e.g. "2 FilmLog, 1 Cineon". */
+  const feedCounts = $derived(
+    (["film_log", "cineon", "adx10"] as FeedKind[])
+      .map((k) => [tickedPrints.filter((i) => feedOf(i) === k).length, feedWords[k]] as const)
+      .filter(([n]) => n)
+      .map(([n, w]) => `${n} ${w}`)
+      .join(", "),
   );
+  const guessed = $derived(app.batchPrintFeed === null ? tickedPrints.filter((i) => i.feed === null).length : 0);
   const stageWords: Record<Stage, string> = { negative: "negative", print: "print", full: "full LUT" };
   const running = $derived(!!app.batchProgress);
 
@@ -65,6 +80,7 @@
     const out = `${gamutLabel(i.output.gamut, app.catalog)} · ${transferLabel(i.output)}`;
     if (i.stage === "negative") return cameraName(i.input, app.catalog);
     if (i.stage === "full") return `${cameraName(i.input, app.catalog)} → ${out}`;
+    if (nNeg === 0) return `${feedWords[feedOf(i)]} → ${out}`;
     return out;
   }
 
@@ -154,6 +170,8 @@
         settings: $state.snapshot(app.match),
         check_only: checkOnly,
         fit_mismatched: app.batchFitMismatched,
+        print_feed: app.batchPrintFeed,
+        cineon_gamut: app.batchCineonGamut,
       });
       if (!checkOnly) app.notify(`Batch finished: ${app.batch.results.filter((r) => r.fitted !== null).length} fitted`);
     } catch (e) {
@@ -238,7 +256,8 @@
   <p class="intro muted">
     Add negative LUTs (camera log → film negative) and print LUTs (film negative → display). Every ticked negative is stacked
     with every ticked print, as two LUT nodes in Resolve, and OpenDRT is matched to each pair. Pairs are named
-    <span class="mono">negative_print</span> from their film stocks. Full LUTs (camera log → display) are matched on their own.
+    <span class="mono">negative_print</span> from their film stocks. With no negative ticked, each print
+    is matched on its own. Full LUTs (camera log → display) are always matched on their own.
     Each LUT is measured and sorted into its list; names that would repeat get a, b, c….
   </p>
 
@@ -321,7 +340,7 @@
   <div class="group-title">Stock names</div>
   <div class="group">
     <div class="row">
-      <div class="label" style="flex: 1 1 auto; min-width: 0">
+      <div class="label">
         Print names from your stock-names table
         <div class="sub">
           e.g. Look4-N_gn_V2 → 2383v1_D60_Neutralized_V2 (a white move D55toD58 adds _D58). Negatives are named from the stock number and
@@ -366,9 +385,48 @@
       </div>
       <div class="value"><button class="btn plain" onclick={() => (app.view = "opendrt")}>Change…</button></div>
     </div>
+    {#if alone}
+      <div class="row">
+        <div class="label">
+          Prints expect
+          <div class="sub">
+            {feedCounts}{guessed ? ` · ${guessed === 1 ? "1 LUT doesn't" : `${guessed} LUTs don't`} say, so Cineon is assumed` : ""}
+          </div>
+        </div>
+        <div class="value">
+          <select
+            value={app.batchPrintFeed ?? "auto"}
+            onchange={(e) => (app.batchPrintFeed = e.currentTarget.value === "auto" ? null : (e.currentTarget.value as FeedKind))}
+            aria-label="Film log the prints expect"
+            title="Automatic reads it from each LUT's text, its name and its folder's name. FilmLog is Deluxe's: ARRI LogC3 with 1.5× log saturation."
+            disabled={running}
+          >
+            <option value="auto">Automatic</option>
+            <option value="film_log">FilmLog (Deluxe)</option>
+            <option value="cineon">Cineon Film Log</option>
+            <option value="adx10">ACES ADX10</option>
+          </select>
+        </div>
+      </div>
+      {#if tickedPrints.some((i) => feedOf(i) === "cineon")}
+        <div class="row">
+          <div class="label">Cineon primaries<div class="sub">What the picture had before Cineon</div></div>
+          <div class="value">
+            <select
+              value={app.batchCineonGamut}
+              onchange={(e) => (app.batchCineonGamut = e.currentTarget.value as CineonGamut)}
+              aria-label="Cineon primaries"
+              disabled={running}
+            >
+              {#each app.catalog?.cineon_gamuts ?? [] as [id, name] (id)}<option value={id}>{name}</option>{/each}
+            </select>
+          </div>
+        </div>
+      {/if}
+    {/if}
     <div class="row">
-      <div class="label">Fit mismatched pairs<div class="sub">Pairs whose 18% gray lands far off, or that clip between the stages, are skipped unless this is on</div></div>
-      <div class="value"><Toggle bind:checked={app.batchFitMismatched} label="Fit mismatched pairs" /></div>
+      <div class="label">Fit mismatched LUTs<div class="sub">Pairs or LUTs whose 18% gray lands far off, or that clip between the stages, are skipped unless this is on</div></div>
+      <div class="value"><Toggle bind:checked={app.batchFitMismatched} label="Fit mismatched LUTs" /></div>
     </div>
     <div class="row go">
       {#if app.batchProgress}
@@ -382,9 +440,7 @@
         <button class="btn" onclick={() => api.batchCancel()}><Icon name="stop" size={13} /> Stop</button>
       {:else}
         <span class="muted"
-          >{pairs} pair{pairs === 1 ? "" : "s"}{nFull ? ` + ${nFull} full LUT${nFull === 1 ? "" : "s"}` : ""}{jobs
-            ? ` · about ${duration(jobs * perPair)}`
-            : ""}</span
+          >{jobs ? `${kinds.join(" + ")} · about ${duration(jobs * perPair)}` : nNeg ? "Tick at least one print or full LUT" : "Nothing ticked"}</span
         >
         <span class="grow"></span>
         <button class="btn" onclick={() => run(true)} disabled={!jobs}>Check</button>
@@ -429,7 +485,7 @@
           </span>
           <button class="pair" onclick={() => (open = open === r.name ? null : r.name)}>
             <Icon name="chevron" size={11} />
-            <span class="mono">{r.name}</span>{#if r.full}<span class="tag">full</span>{/if}
+            <span class="mono">{r.name}</span>{#if r.full}<span class="tag">full</span>{:else if r.print_input}<span class="tag">print</span>{/if}
           </button>
           <span class="num">
             {#if r.fitted !== null}
@@ -459,6 +515,9 @@
           <div class="detail fade-in">
             {#if r.full}
               <div><span class="faint">Full LUT</span> {r.print}, matched on its own</div>
+              <div><span class="faint">Check</span> 18% gray → {fmt(r.check.gray_nits, 2)} nits</div>
+            {:else if r.print_input}
+              <div><span class="faint">Print</span> {r.print}, matched on its own · <span class="faint">fed</span> {r.print_input}</div>
               <div><span class="faint">Check</span> 18% gray → {fmt(r.check.gray_nits, 2)} nits</div>
             {:else}
               <div><span class="faint">Negative</span> {r.negative} · <span class="faint">Print</span> {r.print}</div>
@@ -515,12 +574,12 @@
     gap: 18px;
     margin-bottom: 20px;
   }
-  @media (max-width: 1200px) {
+  @media (max-width: 1480px) {
     .cols {
       grid-template-columns: 1fr 1fr;
     }
   }
-  @media (max-width: 900px) {
+  @media (max-width: 1060px) {
     .cols {
       grid-template-columns: 1fr;
     }
@@ -531,13 +590,15 @@
   .measured {
     display: flex;
     gap: 4px;
-    align-items: center;
+    align-items: baseline;
     min-width: 0;
   }
+  .measured :global(svg),
+  .pair :global(svg) {
+    flex: none;
+  }
   .ell {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     min-width: 0;
   }
   .stage-pick {
@@ -582,7 +643,7 @@
     border-color: var(--accent);
   }
   .list {
-    max-height: 340px;
+    max-height: 420px;
     overflow: auto;
   }
   .item {
@@ -597,17 +658,13 @@
     min-width: 0;
   }
   .item .sub {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .name {
     all: unset;
     cursor: text;
     font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     display: block;
     max-width: 100%;
   }
@@ -643,14 +700,9 @@
   }
   .names {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
     gap: 16px;
     padding: 10px 12px 12px;
-  }
-  @media (max-width: 900px) {
-    .names {
-      grid-template-columns: 1fr;
-    }
   }
   .ntable {
     display: flex;
@@ -753,6 +805,21 @@
     cursor: pointer;
     font-weight: 600;
   }
+  /* Narrow window: the name gets a line of its own above the numbers. */
+  @media (max-width: 1160px) {
+    .tr {
+      grid-template-columns: 28px 130px repeat(4, minmax(56px, 1fr)) 100px;
+      row-gap: 3px;
+    }
+    .tr > :nth-child(2),
+    .tr.th > button:nth-child(2) {
+      grid-column: 2 / -1;
+    }
+    .tr > :nth-child(3),
+    .tr.th > button:nth-child(3) {
+      grid-column: 2;
+    }
+  }
   .pair {
     all: unset;
     cursor: pointer;
@@ -762,9 +829,8 @@
     min-width: 0;
   }
   .pair .mono {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .tr.open .pair :global(svg) {
     transform: rotate(90deg);

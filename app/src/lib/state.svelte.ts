@@ -9,6 +9,8 @@ import {
   type Analysis,
   type AppInfo,
   type BatchView,
+  type CineonGamut,
+  type FeedKind,
   type Catalog,
   type ChartAnalysis,
   type ChartCatalog,
@@ -75,6 +77,9 @@ class AppState {
   /** The run in progress: pairs done / total, when it started, the latest pair. */
   batchProgress = $state<{ done: number; total: number; started: number; last: string } | null>(null);
   batchFitMismatched = $state(false);
+  /** Prints on their own: the film log they are fed (null: what each LUT says, else Cineon). */
+  batchPrintFeed = $state<FeedKind | null>(null);
+  batchCineonGamut = $state<CineonGamut>("rec709");
 
   /* Chart matching. */
   chartCatalog = $state<ChartCatalog | null>(null);
@@ -226,6 +231,8 @@ class AppState {
       chartWhiteBalance: this.chart.white_balance,
       chartDisplay: this.chartDisplay,
       odrtChart: $state.snapshot(this.odrtChart),
+      batchPrintFeed: this.batchPrintFeed,
+      batchCineonGamut: this.batchCineonGamut,
       autoUpdate: updates.auto,
       through: this.through ? $state.snapshot(this.through) : null,
       lastDir: this.lastDir,
@@ -258,6 +265,9 @@ class AppState {
         ),
       ) as unknown as MatchSettings;
     if (prefs.through && typeof prefs.through === "object") this.through = prefs.through as Through;
+    if (["cineon", "adx10", "film_log"].includes(prefs.batchPrintFeed as string)) this.batchPrintFeed = prefs.batchPrintFeed as FeedKind;
+    if (["rec709", "p3_d65", "rec2020", "da_vinci_wide_gamut", "arri_wide_gamut3"].includes(prefs.batchCineonGamut as string))
+      this.batchCineonGamut = prefs.batchCineonGamut as CineonGamut;
     if (typeof prefs.lastDir === "string") this.lastDir = prefs.lastDir;
   }
 }

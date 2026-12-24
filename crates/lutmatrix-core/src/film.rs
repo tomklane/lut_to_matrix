@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lut::{Interpolation, Lut, Transform};
 use crate::math::Vec3;
+use crate::spaces::{CameraSpaceId, CineonGamut, InputSpace};
 
 /// A negative LUT followed by a print LUT (or any chain), applied in order.
 #[derive(Debug, Clone)]
@@ -46,6 +47,94 @@ impl Transform for Stack {
     fn output_max(&self) -> Option<[f64; 3]> {
         self.stages.last().and_then(|l| l.output_max())
     }
+}
+
+/// The film log a print LUT takes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedKind {
+    /// Cineon film log: what most print film looks are made for.
+    #[default]
+    Cineon,
+    Adx10,
+    /// Deluxe "FilmLog" 33/34: ARRI LogC3 / AWG3 with 1.5× saturation on the log codes.
+    FilmLog,
+}
+
+/// What a print LUT is fed when it is matched on its own, without a negative LUT in front
+/// (DECISIONS.md D63).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Feed {
+    pub kind: FeedKind,
+    /// The primaries behind Cineon codes (only for [`FeedKind::Cineon`]).
+    #[serde(default)]
+    pub cineon_gamut: CineonGamut,
+}
+
+/// FilmLog's saturation gain on LogC3 code values, about the plain RGB mean. Measured on the
+/// 34 transform (1.499; DECISIONS.md D63).
+pub const FILM_LOG_SATURATION: f64 = 1.5;
+
+impl Feed {
+    /// The space scene colours are encoded in before [`FeedPrint`].
+    pub fn input(&self) -> InputSpace {
+        match self.kind {
+            FeedKind::Cineon => InputSpace { cineon_gamut: self.cineon_gamut, ..InputSpace::new(CameraSpaceId::CineonFilmLog) },
+            FeedKind::Adx10 => InputSpace::new(CameraSpaceId::Adx10),
+            FeedKind::FilmLog => InputSpace::new(CameraSpaceId::ArriLogC3Awg3),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self.kind {
+            FeedKind::FilmLog => "FilmLog (ARRI LogC3 / AWG3, 1.5× log saturation)".into(),
+            _ => self.input().name(),
+        }
+    }
+}
+
+/// A print LUT as fed by a [`Feed`]: takes the codes of [`Feed::input`].
+pub struct FeedPrint<'a> {
+    pub print: &'a Lut,
+    pub kind: FeedKind,
+}
+
+impl Transform for FeedPrint<'_> {
+    fn apply_rgb(&self, rgb: &Vec3, interp: Interpolation) -> Vec3 {
+        if self.kind != FeedKind::FilmLog {
+            return self.print.apply(rgb, interp);
+        }
+        let mean = (rgb.x + rgb.y + rgb.z) / 3.0;
+        // The FilmLog transform is a LUT of its own, so its codes end at 0 and 1.
+        self.print.apply(&rgb.map(|v| (mean + FILM_LOG_SATURATION * (v - mean)).clamp(0.0, 1.0)), interp)
+    }
+    fn in_domain_rgb(&self, rgb: &Vec3) -> bool {
+        match self.kind {
+            FeedKind::FilmLog => rgb.iter().all(|v| (0.0..=1.0).contains(v)),
+            _ => self.print.in_domain(rgb),
+        }
+    }
+    fn output_max(&self) -> Option<[f64; 3]> {
+        self.print.output_max()
+    }
+}
+
+/// Which film log a print LUT says it takes: Cineon or ADX10 from its header or name, else
+/// FilmLog from its header, its name or the folders it is in ("Looks_FilmLog_D65"). None if
+/// nothing says.
+pub fn detect_feed(lut: &Lut, path: &str) -> Option<FeedKind> {
+    let d = crate::detect::detect(lut);
+    if d.input.confidence >= crate::detect::Confidence::Medium {
+        match d.input.value.id {
+            CameraSpaceId::CineonFilmLog => return Some(FeedKind::Cineon),
+            CameraSpaceId::Adx10 => return Some(FeedKind::Adx10),
+            _ => {}
+        }
+    }
+    let re = Regex::new(r"(?i)film[ _-]?log").expect("valid pattern");
+    let near = path.rsplit(['/', '\\']).take(3);
+    let says = near.chain(lut.title.as_deref()).chain(lut.comments.iter().map(String::as_str)).any(|t| re.is_match(t));
+    says.then_some(FeedKind::FilmLog)
 }
 
 /// The user's names for print looks and profile variants.
@@ -439,5 +528,31 @@ mod tests {
         assert!((by_hand - Vec3::new(0.16, 0.04, 0.01)).abs().max() < 5e-3, "{by_hand:?}");
         let f = FnTransform(|c: &Vec3| *c);
         assert!(f.output_max().is_none());
+    }
+
+    #[test]
+    fn what_a_print_is_fed() {
+        let lut = |name: &str, comment: &str| {
+            let mut l = Lut::from_3d(crate::lut::Lut3D::from_fn(2, |v| v));
+            l.filename = Some(name.into());
+            l.comments = vec![comment.into()];
+            l
+        };
+        let l = lut("Look4-N_To_Rec709_2-4.dat", "");
+        assert_eq!(detect_feed(&l, "E:\\luts\\Looks_FilmLog_REC709\\Look4-N_To_Rec709_2-4.dat"), Some(FeedKind::FilmLog));
+        assert_eq!(detect_feed(&l, "/luts/Look4-N_To_Rec709_2-4.dat"), None);
+        assert_eq!(detect_feed(&lut("a.cube", "Input: Cineon Log"), "/FilmLog/a.cube"), Some(FeedKind::Cineon));
+        assert_eq!(detect_feed(&lut("ADX10_look.cube", ""), "ADX10_look.cube"), Some(FeedKind::Adx10));
+    }
+
+    #[test]
+    fn film_log_feed() {
+        let l = Lut::from_3d(crate::lut::Lut3D::from_fn(2, |v| v));
+        let f = FeedPrint { print: &l, kind: FeedKind::FilmLog };
+        let o = f.apply_rgb(&Vec3::new(0.5, 0.4, 0.3), Interpolation::Tetrahedral);
+        assert!((o - Vec3::new(0.55, 0.4, 0.25)).norm() < 1e-12);
+        let g = f.apply_rgb(&Vec3::new(0.39, 0.39, 0.39), Interpolation::Tetrahedral);
+        assert!((g.x - 0.39).abs() < 1e-12, "neutrals stay");
+        assert!(f.apply_rgb(&Vec3::new(1.0, 0.0, 0.0), Interpolation::Tetrahedral).x <= 1.0);
     }
 }
