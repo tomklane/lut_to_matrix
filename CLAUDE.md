@@ -32,6 +32,7 @@ crates/lutmatrix-core      all colour math, LUT I/O, fitting, DCTL generation. N
                            Hue Shaping, D52) to a LUT
   src/hue_layers.rs        fit Hue Shaping's film layers + polynomials (D57), jointly with the
                            look values, with artifact limits
+  src/film.rs, batch.rs    film stages, stock names, print feeds (D63); batch matching
   src/hue_spline.rs        fit Hue Shaping's TPS3D part (D56), with its artifact limits
   src/gray_axis.rs         a LUT's gray axis (tint by level)
   src/preset_store.rs      the user's local preset library (app data folder)

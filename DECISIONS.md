@@ -1168,3 +1168,26 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - When the text names an input that isn't supported, no input is claimed from the output side:
   the confidence drops to "low" or "none" and the user chooses.
 - Checked by hand on the user's own library: 44 files and 73 more names.
+
+## D63 — Prints without negatives in a batch (user request 2026-12-24)
+- With no negative ticked, every ticked print is matched on its own (before, only pairs ran).
+  With a negative ticked nothing changes: pairs only, so a run never mixes the two readings of a
+  print.
+- A print takes film log, so scene colours must be encoded first, and which film log matters:
+  a FilmLog print fed Cineon is 7–8 ΔE2000 off on average. **Feed**: Cineon (with the primaries
+  choice of D61), ADX10, or **FilmLog** (Deluxe 33/34).
+- FilmLog is modelled as ARRI LogC3 / AWG3 with 1.5× saturation on the log codes about the plain
+  RGB mean, ended at 0 and 1. Against LUTs with the real transform baked in (three prints,
+  1,584 colours each, −5…+5 stops): mean 0.30–0.33 ΔE2000, p95 1.4–1.6, largest 5–7 on extreme
+  colours; stacking the real transform LUT gives 0.1. For those, add that LUT as the negative.
+- Automatic: the LUT's text or name for Cineon/ADX10; then "FilmLog" in its text, name or the
+  two folders above it; else Cineon, and the app says how many LUTs didn't say.
+- The preset gets the print's own name, and a note of what it was fed.
+
+## D64 — Text in the app is never cut (user request 2026-12-24)
+- Settings rows: the label takes the room the control leaves and wraps; the control keeps its
+  size. Groups clip, so before this a long description pushed its switch out of view.
+- Names of LUTs and presets wrap anywhere instead of ending in "…".
+- Checked in a browser for every view at 940 (the smallest window), 1200 and 1600 px, also with
+  wider letter spacing as a stand-in for other system fonts: no text outside its box, no control
+  cut, no text under a control.
