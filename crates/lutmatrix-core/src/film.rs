@@ -291,7 +291,7 @@ pub const NEGATIVE_SLOPE: f64 = 1.4;
 
 /// Measure what stage a LUT is:
 /// 1. **Camera space in?** From the name or header (medium or high confidence: "LogC",
-///    "AWG", "ACES2065"…). If so, scene gray is swept −10…+10 stops through it;
+///    "AWG", "ACES2065"…; not Cineon or ADX, which are film log). If so, scene gray is swept −10…+10 stops through it;
 ///    otherwise the neutral axis of the input code is swept.
 /// 2. **Log or display out?** Where the output passes the mid-tones (code 0.42), a log
 ///    output rises like a log encoding (≤ 0.115 code per stop, or ≤ 1.4 per input code); a
@@ -301,7 +301,10 @@ pub const NEGATIVE_SLOPE: f64 = 1.4;
 pub fn measure_stage(lut: &Lut) -> StageMeasure {
     let mean = |o: Vec3| (o.x + o.y + o.z) / 3.0;
     let d = crate::detect::detect(lut);
-    let camera = d.input.confidence >= crate::detect::Confidence::Medium;
+    let known = d.input.confidence >= crate::detect::Confidence::Medium;
+    // Cineon and ADX are what a negative puts out: such a LUT is a print, not a full look.
+    let film_log = known && d.input.value.id.is_film_log();
+    let camera = known && !film_log;
     // (x, output) along the ramp, x in stops (camera) or input code (unknown).
     let ramp: Vec<(f64, f64)> = if camera {
         let inp = d.input.value;
@@ -341,6 +344,7 @@ pub fn measure_stage(lut: &Lut) -> StageMeasure {
         (true, true) => (Stage::Negative, format!("{} in, log out ({how})", d.input.value.name())),
         (true, false) => (Stage::Full, format!("{} in, display out ({how})", d.input.value.name())),
         (false, true) => (Stage::Negative, format!("log out ({how}); input space not recognised")),
+        (false, false) if film_log => (Stage::Print, format!("{} in, display out ({how})", d.input.value.def().name)),
         (false, false) => (Stage::Print, format!("film log in, display out ({how})")),
     };
     StageMeasure { stage, slope, per_stop: camera, reason }

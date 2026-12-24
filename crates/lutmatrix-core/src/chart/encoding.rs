@@ -159,6 +159,9 @@ pub fn curve_id(c: LogCurve) -> &'static str {
         LogCurve::BmdFilmGen5 => "gen5",
         LogCurve::FLog => "flog",
         LogCurve::FLog2 => "flog2",
+        // Film densities: LUT inputs only (not in `still_curves`).
+        LogCurve::Cineon => "cineon",
+        LogCurve::Adx10 => "adx10",
     }
 }
 
@@ -179,7 +182,7 @@ pub fn paired_gamut(c: LogCurve) -> Option<StillGamut> {
         LogCurve::CanonLog2 | LogCurve::CanonLog3 => StillGamut::CanonCinemaGamut,
         LogCurve::BmdFilmGen5 => StillGamut::BmdWideGamutGen5,
         LogCurve::FLog | LogCurve::FLog2 => StillGamut::Rec2020,
-        LogCurve::Linear => return None,
+        LogCurve::Cineon | LogCurve::Adx10 | LogCurve::Linear => return None,
     })
 }
 

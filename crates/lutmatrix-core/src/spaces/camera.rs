@@ -50,6 +50,47 @@ pub enum CameraSpaceId {
     DaVinciIntermediateDwg,
     AcesCctAp1,
     Aces2065Ap0,
+    CineonFilmLog,
+    Adx10,
+}
+
+/// Primaries of a Cineon input. Cineon is a film density encoding without primaries of its
+/// own; they are whatever the picture had when it was encoded (DECISIONS.md D61).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CineonGamut {
+    /// What Resolve's film looks are normally fed.
+    #[default]
+    Rec709,
+    P3D65,
+    Rec2020,
+    DaVinciWideGamut,
+    ArriWideGamut3,
+}
+
+impl CineonGamut {
+    pub const ALL: [CineonGamut; 5] =
+        [CineonGamut::Rec709, CineonGamut::P3D65, CineonGamut::Rec2020, CineonGamut::DaVinciWideGamut, CineonGamut::ArriWideGamut3];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CineonGamut::Rec709 => "Rec.709",
+            CineonGamut::P3D65 => "P3-D65",
+            CineonGamut::Rec2020 => "Rec.2020",
+            CineonGamut::DaVinciWideGamut => "DaVinci WG",
+            CineonGamut::ArriWideGamut3 => "ARRI WG3",
+        }
+    }
+
+    pub fn primaries(self) -> Primaries {
+        match self {
+            CineonGamut::Rec709 => gamuts::REC709,
+            CineonGamut::P3D65 => gamuts::P3_D65,
+            CineonGamut::Rec2020 => gamuts::REC2020,
+            CineonGamut::DaVinciWideGamut => gamuts::DWG,
+            CineonGamut::ArriWideGamut3 => gamuts::AWG3,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -192,7 +233,8 @@ pub static CAMERA_SPACES: &[CameraSpace] = &[
         gamut: gamuts::F_GAMUT,
         gamut_name: "F-Gamut",
         keywords: &[
-            kw_unless("flog", 4.0, &["flog2"]),
+            // "LF LogC" (ARRI large format) runs into "flog" too.
+            kw_unless("flog", 4.0, &["flog2", "lflogc"]),
             kw_unless("fgamut", 1.5, &["flog2"]),
             kw_unless("fujifilm", 1.0, &["flog2"]),
         ],
@@ -235,6 +277,24 @@ pub static CAMERA_SPACES: &[CameraSpace] = &[
         gamut_name: "ACES AP0",
         keywords: &[kw("aces2065", 5.0), kw("ap0", 3.0), kw_unless("aces", 1.0, &["acescct", "acescg"])],
     },
+    CameraSpace {
+        id: CameraSpaceId::CineonFilmLog,
+        name: "Cineon Film Log",
+        curve: LogCurve::Cineon,
+        // The default; `InputSpace::cineon_gamut` chooses.
+        gamut: gamuts::REC709,
+        gamut_name: "Rec.709",
+        keywords: &[kw("cineon", 4.0), kw("cinlog", 3.0)],
+    },
+    CameraSpace {
+        id: CameraSpaceId::Adx10,
+        name: "ACES ADX10",
+        curve: LogCurve::Adx10,
+        gamut: gamuts::ADX_EXPOSURE,
+        gamut_name: "Academy printing density",
+        // ADX16 scales its codes differently (see detect.rs).
+        keywords: &[kw("adx10", 5.0), kw_unless("=adx", 4.0, &["adx16"]), kw("academyprintingdensity", 4.0)],
+    },
 ];
 
 pub fn camera_space(id: CameraSpaceId) -> &'static CameraSpace {
@@ -254,15 +314,41 @@ pub struct InputSpace {
     /// Chromatic adaptation used when the gamut's white is not D65 (ACES AP1, BMD WG).
     #[serde(default)]
     pub white_cat: Cat,
+    /// Primaries of a Cineon input (ignored by other spaces).
+    #[serde(default)]
+    pub cineon_gamut: CineonGamut,
 }
 
 fn default_ei() -> u16 {
     800
 }
 
+impl CameraSpaceId {
+    /// A film density encoding: what a negative LUT puts out and a print LUT takes in.
+    pub fn is_film_log(self) -> bool {
+        matches!(self, CameraSpaceId::CineonFilmLog | CameraSpaceId::Adx10)
+    }
+}
+
 impl InputSpace {
     pub fn new(id: CameraSpaceId) -> Self {
-        Self { id, arri_ei: 800, white_cat: Cat::Bradford }
+        Self { id, arri_ei: 800, white_cat: Cat::Bradford, cineon_gamut: CineonGamut::Rec709 }
+    }
+
+    /// Primaries of the scene-linear RGB behind the code values.
+    pub fn primaries(&self) -> Primaries {
+        match self.id {
+            CameraSpaceId::CineonFilmLog => self.cineon_gamut.primaries(),
+            _ => self.def().gamut,
+        }
+    }
+
+    /// Mixes code values before the curve (ADX density crosstalk).
+    fn crosstalk(&self) -> Option<Mat3> {
+        (self.id == CameraSpaceId::Adx10).then(|| {
+            let m = gamuts::ADX_CROSSTALK;
+            Mat3::from_fn(|r, c| m[r][c])
+        })
     }
 
     pub fn def(&self) -> &'static CameraSpace {
@@ -279,6 +365,7 @@ impl InputSpace {
     pub fn name(&self) -> String {
         match self.def().curve {
             LogCurve::ArriLogC3 { .. } => format!("{} (EI {})", self.def().name, self.arri_ei),
+            LogCurve::Cineon => format!("{} / {}", self.def().name, self.cineon_gamut.name()),
             _ => self.def().name.to_string(),
         }
     }
@@ -286,7 +373,7 @@ impl InputSpace {
     /// Camera-linear RGB → CIE XYZ, adapted to D65 when the gamut white differs
     /// (DECISIONS.md D6), so that neutral input is always D65.
     pub fn rgb_to_xyz_d65(&self) -> Mat3 {
-        let g = self.def().gamut;
+        let g = self.primaries();
         let m = g.rgb_to_xyz();
         if g.white == whites::D65 {
             m
@@ -302,11 +389,19 @@ impl InputSpace {
     /// Scene-linear camera RGB → LUT input code values.
     pub fn encode(&self, rgb: &Vec3) -> Vec3 {
         let c = self.curve();
-        rgb.map(|v| c.encode(v))
+        let code = rgb.map(|v| c.encode(v));
+        match self.crosstalk() {
+            Some(m) => m.try_inverse().expect("invertible") * code,
+            None => code,
+        }
     }
 
     pub fn decode(&self, code: &Vec3) -> Vec3 {
         let c = self.curve();
+        let code = match self.crosstalk() {
+            Some(m) => m * code,
+            None => *code,
+        };
         code.map(|v| c.decode(v))
     }
 }

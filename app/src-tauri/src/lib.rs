@@ -22,7 +22,7 @@ use lutmatrix_core::sample::Settings;
 use lutmatrix_core::spaces::camera::CAMERA_SPACES;
 use lutmatrix_core::spaces::curves::{LogCurve, ARRI_LOGC3_EIS};
 use lutmatrix_core::spaces::display::PQ_PEAK_PRESETS;
-use lutmatrix_core::spaces::{DisplayGamut, InputSpace, OutputSpace};
+use lutmatrix_core::spaces::{CameraSpaceId, CineonGamut, DisplayGamut, InputSpace, OutputSpace};
 use lutmatrix_opendrt::writer::lut_match_dctl;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -115,6 +115,8 @@ struct CameraEntry {
     name: &'static str,
     gamut_name: &'static str,
     has_ei: bool,
+    /// Cineon: the primaries are a choice (`Catalog::cineon_gamuts`).
+    has_gamuts: bool,
 }
 
 #[derive(Serialize)]
@@ -122,6 +124,7 @@ struct Catalog {
     cameras: Vec<CameraEntry>,
     gamuts: Vec<(DisplayGamut, &'static str)>,
     arri_eis: Vec<u16>,
+    cineon_gamuts: Vec<(CineonGamut, &'static str)>,
     pq_peaks: Vec<f64>,
 }
 
@@ -135,10 +138,12 @@ fn catalog() -> Catalog {
                 name: c.name,
                 gamut_name: c.gamut_name,
                 has_ei: matches!(c.curve, LogCurve::ArriLogC3 { .. }),
+                has_gamuts: c.id == CameraSpaceId::CineonFilmLog,
             })
             .collect(),
         gamuts: DisplayGamut::ALL.iter().map(|g| (*g, g.name())).collect(),
         arri_eis: ARRI_LOGC3_EIS.to_vec(),
+        cineon_gamuts: CineonGamut::ALL.iter().map(|g| (*g, g.name())).collect(),
         pq_peaks: PQ_PEAK_PRESETS.to_vec(),
     }
 }

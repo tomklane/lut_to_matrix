@@ -136,3 +136,18 @@ pub const P3_DCI: Primaries = Primaries {
     white: whites::DCI,
     ..P3_D65
 };
+
+/// Scene exposure as ACES ADX sees it: the primaries of `EXP_TO_ACES`, so that this gamut's
+/// RGB → XYZ matrix is that matrix followed by AP0 → XYZ (to the CTL's 5 decimals). Source:
+/// AMPAS aces-dev v1.3, `ACEScsc.Academy.ADX10_to_ACES.ctl`; white = ACES.
+pub const ADX_EXPOSURE: Primaries = Primaries {
+    r: Xy::new(0.663_746_671_982_972, 0.322_376_240_256_906_9),
+    g: Xy::new(0.150_933_686_759_559_84, 0.745_126_023_878_768_6),
+    b: Xy::new(0.127_574_092_302_894_04, 0.063_537_441_293_659_01),
+    white: whites::ACES,
+};
+
+/// ADX channel dependent → channel independent density (`CDD_TO_CID`, transposed to act on
+/// column vectors). Source: as [`ADX_EXPOSURE`]. The rows sum to 1, so it acts the same on
+/// code values as on densities, and leaves neutrals alone.
+pub const ADX_CROSSTALK: [[f64; 3]; 3] = [[0.75573, 0.22197, 0.02230], [0.05901, 0.96928, -0.02829], [0.16134, 0.07406, 0.76460]];
