@@ -55,7 +55,13 @@ pub fn parse_cube(text: &str) -> Result<Lut, LutError> {
                 "LUT_3D_INPUT_RANGE" => range_3d = Some(parse2(rest).ok_or_else(|| err("need 2 numbers"))?),
                 "LUT_IN_VIDEO_RANGE" => warnings.push("LUT declares video-range input (LUT_IN_VIDEO_RANGE)".into()),
                 "LUT_OUT_VIDEO_RANGE" => warnings.push("LUT declares video-range output (LUT_OUT_VIDEO_RANGE)".into()),
-                other => warnings.push(format!("line {line_no}: ignored keyword {other}")),
+                other => {
+                    warnings.push(format!("line {line_no}: ignored keyword {other}"));
+                    // It may say what the LUT is for (INPUT_COLORSPACE …): kept for detection.
+                    if !rest.is_empty() {
+                        comments.push(format!("{kw}: {rest}"));
+                    }
+                }
             }
             continue;
         }
