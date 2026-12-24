@@ -33,6 +33,8 @@ const cameras: [string, string, string, boolean][] = [
   ["da_vinci_intermediate_dwg", "DaVinci Intermediate / DWG", "DaVinci Wide Gamut", false],
   ["aces_cct_ap1", "ACEScct / AP1", "ACES AP1", false],
   ["aces2065_ap0", "ACES2065-1 (linear AP0)", "ACES AP0", false],
+  ["cineon_film_log", "Cineon Film Log", "Rec.709", false],
+  ["adx10", "ACES ADX10", "ACES AP0", false],
 ];
 
 let presets: PresetRow[] = params.has("empty")
@@ -51,9 +53,10 @@ export async function mockInvoke(cmd: string, args: Record<string, any> = {}): P
       return { version: "0.1.0", os: params.get("os") ?? "macos", data_dir: "/Users/you/Library/Application Support/LUT Matrix", presets_dir: "/Users/you/Library/Application Support/LUT Matrix/opendrt-presets" };
     case "catalog":
       return {
-        cameras: cameras.map(([id, name, gamut_name, has_ei]) => ({ id, name, gamut_name, has_ei })),
+        cameras: cameras.map(([id, name, gamut_name, has_ei]) => ({ id, name, gamut_name, has_ei, has_gamuts: id === "cineon_film_log" })),
         gamuts: [["rec709", "Rec.709"], ["p3_d65", "P3-D65"], ["p3_dci", "P3-DCI"], ["rec2020", "Rec.2020"]],
         arri_eis: [160, 200, 250, 320, 400, 500, 640, 800, 1000, 1280, 1600],
+        cineon_gamuts: [["rec709", "Rec.709"], ["p3_d65", "P3-D65"], ["rec2020", "Rec.2020"], ["da_vinci_wide_gamut", "DaVinci WG"], ["arri_wide_gamut3", "ARRI WG3"]],
         pq_peaks: [100, 300, 600, 1000, 2000, 4000, 10000],
       };
     case "load_prefs":

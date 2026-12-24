@@ -295,6 +295,7 @@ export function gamutLabel(g: string, catalog: Catalog | null): string {
 export function cameraName(i: InputSpace, catalog: Catalog | null): string {
   const c = catalog?.cameras.find((c) => c.id === i.id);
   if (!c) return i.id;
+  if (c.has_gamuts) return `${c.name} / ${catalog?.cineon_gamuts.find(([id]) => id === (i.cineon_gamut ?? "rec709"))?.[1] ?? ""}`;
   return c.has_ei ? `${c.name} (EI ${i.arri_ei})` : c.name;
 }
 

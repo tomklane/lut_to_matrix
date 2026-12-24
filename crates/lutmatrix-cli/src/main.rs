@@ -15,7 +15,7 @@ use lutmatrix_core::math::{Cat, Mat3};
 use lutmatrix_core::opendrt_match::{match_opendrt, MatchSettings, OpenDrtMatch};
 use lutmatrix_core::preset_store::{import_file, PresetStore, StoredPreset};
 use lutmatrix_core::sample::{GrayAnchor, Settings, WhiteMode};
-use lutmatrix_core::spaces::{CameraSpaceId, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
+use lutmatrix_core::spaces::{CameraSpaceId, CineonGamut, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
 use lutmatrix_opendrt::writer::lut_match_dctl;
 
 #[derive(Parser)]
@@ -84,6 +84,10 @@ struct SpaceOpts {
     /// PQ peak luminance (cd/m²).
     #[arg(long)]
     peak: Option<f64>,
+    /// Primaries of a Cineon input: rec709 (default), p3_d65, rec2020,
+    /// da_vinci_wide_gamut, arri_wide_gamut3.
+    #[arg(long)]
+    cineon_gamut: Option<String>,
 }
 
 impl SpaceOpts {
@@ -95,6 +99,9 @@ impl SpaceOpts {
         }
         if let Some(ei) = self.ei {
             input.arri_ei = ei;
+        }
+        if let Some(g) = &self.cineon_gamut {
+            input.cineon_gamut = parse_id::<CineonGamut>(g, "Cineon gamut")?;
         }
         let mut output = d.output_space();
         if let Some(g) = &self.gamut {
@@ -190,6 +197,8 @@ struct OdrtArgs {
 }
 
 #[derive(Subcommand)]
+// Parsed once per run, so the size of the largest variant doesn't matter.
+#[allow(clippy::large_enum_variant)]
 enum OdrtCmd {
     /// Fit OpenDRT's look parameters to a LUT and save the result in your preset library.
     Fit {
@@ -585,7 +594,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         Some(p) => StockNames::load(p)?,
         None => StockNames::default(),
     };
-    let spaces = SpaceOpts { input: a.input.clone(), ei: a.ei, gamut: a.gamut.clone(), transfer: a.transfer.clone(), peak: None };
+    let spaces = SpaceOpts { input: a.input.clone(), ei: a.ei, gamut: a.gamut.clone(), transfer: a.transfer.clone(), peak: None, cineon_gamut: None };
     let file = |p: &PathBuf| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     // Every LUT is measured; given lists keep the stage they were given as.
     let mut loaded: Vec<(PathBuf, Stage, Lut)> = Vec::new();

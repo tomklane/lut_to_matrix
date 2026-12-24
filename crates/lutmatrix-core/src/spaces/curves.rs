@@ -43,6 +43,11 @@ pub enum LogCurve {
     DaVinciIntermediate,
     /// ACEScct.
     AcesCct,
+    /// Kodak Cineon log (Resolve's "Cineon Film Log").
+    Cineon,
+    /// ACES ADX10, for neutrals: printing density → scene exposure. Colours also need the
+    /// density crosstalk in [`super::gamuts::ADX_CROSSTALK`].
+    Adx10,
     /// No curve: the code value is scene-linear (e.g. ACES2065-1).
     Linear,
 }
@@ -240,6 +245,103 @@ const ACESCCT_Y_BRK: f64 = 0.155_251_141_552_511;
 const ACESCCT_A: f64 = 10.540_237_741_654_5;
 const ACESCCT_B: f64 = 0.072_905_534_195_835_5;
 
+// ---------------------------------------------------------------------------
+// Cineon
+// Source: Kodak, "Conversion of 10-bit Log Film Data to 8-bit Linear or Video Data for the
+// Cineon Digital Film System" (1995): 0.002 density per code, negative gamma 0.6, white 685,
+// black 95, black offset 10^((95 − 685)·0.002/0.6) taken out so that code 95 is 0. The same
+// numbers are in colour-science 0.4.7 (`log_encoding_Cineon`) and in Resolve's own
+// "Cineon Log to Linear" table (which spans −0.00565 … 13.5217, as this does).
+// ---------------------------------------------------------------------------
+const CINEON_WHITE: f64 = 685.0;
+const CINEON_BLACK: f64 = 95.0;
+/// Codes per decade of exposure: 0.6 / 0.002.
+const CINEON_RANGE: f64 = 300.0;
+
+fn cineon_encode(x: f64) -> f64 {
+    let black = 10f64.powf((CINEON_BLACK - CINEON_WHITE) / CINEON_RANGE);
+    let v = x * (1.0 - black) + black;
+    // Below code 0 (outside any LUT) the log is continued by its tangent, to stay finite.
+    let v0 = 10f64.powf(-CINEON_WHITE / CINEON_RANGE);
+    if v < v0 {
+        CINEON_RANGE * (v - v0) / (v0 * std::f64::consts::LN_10 * 1023.0)
+    } else {
+        (CINEON_WHITE + CINEON_RANGE * v.log10()) / 1023.0
+    }
+}
+
+fn cineon_decode(y: f64) -> f64 {
+    let black = 10f64.powf((CINEON_BLACK - CINEON_WHITE) / CINEON_RANGE);
+    let v0 = 10f64.powf(-CINEON_WHITE / CINEON_RANGE);
+    let v = if y < 0.0 {
+        v0 + y * 1023.0 * v0 * std::f64::consts::LN_10 / CINEON_RANGE
+    } else {
+        10f64.powf((y * 1023.0 - CINEON_WHITE) / CINEON_RANGE)
+    };
+    (v - black) / (1.0 - black)
+}
+
+// ---------------------------------------------------------------------------
+// ADX10
+// Source: AMPAS aces-dev v1.3, `ACEScsc.Academy.ADX10_to_ACES.ctl` (a1.0.3): code → channel
+// dependent density (code − 95)/500, a 3×3 to channel independent density
+// (`gamuts::ADX_CROSSTALK`), then this curve to relative log exposure, then a 3×3 to ACES
+// (`gamuts::ADX_EXPOSURE`). 18% gray is code 445 (0.435).
+// ---------------------------------------------------------------------------
+/// (channel independent density, log10 exposure): the toe, interpolated linearly.
+const ADX_TOE: [(f64, f64); 11] = [
+    (-0.19, -6.0),
+    (0.01, -2.721_718_645),
+    (0.028, -2.521_718_645),
+    (0.054, -2.321_718_645),
+    (0.095, -2.121_718_645),
+    (0.145, -1.921_718_645),
+    (0.22, -1.721_718_645),
+    (0.3, -1.521_718_645),
+    (0.4, -1.321_718_645),
+    (0.5, -1.121_718_645),
+    (0.6, -0.926_545_676_714_876),
+];
+/// The straight line above: log10 exposure = density·100/55 − REF_PT.
+const ADX_GAMMA: f64 = 0.55;
+
+fn adx_ref_pt() -> f64 {
+    (7120.0 - 1520.0) / 8000.0 / ADX_GAMMA - 0.18f64.log10()
+}
+
+/// Exposure below which the curve is continued by its tangent (the CTL clamps there; a
+/// continued curve keeps every value invertible, and lies outside any LUT).
+const ADX_MIN: f64 = 1e-6;
+
+fn adx_toe_slope() -> f64 {
+    (ADX_TOE[1].0 - ADX_TOE[0].0) / (ADX_TOE[1].1 - ADX_TOE[0].1) / (ADX_MIN * std::f64::consts::LN_10)
+}
+
+fn adx_encode(x: f64) -> f64 {
+    let cid = if x < ADX_MIN {
+        ADX_TOE[0].0 + (x - ADX_MIN) * adx_toe_slope()
+    } else {
+        let e = x.log10();
+        match ADX_TOE.windows(2).find(|w| e <= w[1].1) {
+            Some(w) => w[0].0 + (e - w[0].1) * (w[1].0 - w[0].0) / (w[1].1 - w[0].1),
+            None => (e + adx_ref_pt()) * ADX_GAMMA,
+        }
+    };
+    (cid * 500.0 + 95.0) / 1023.0
+}
+
+fn adx_decode(y: f64) -> f64 {
+    let cid = (y * 1023.0 - 95.0) / 500.0;
+    if cid < ADX_TOE[0].0 {
+        return ADX_MIN + (cid - ADX_TOE[0].0) / adx_toe_slope();
+    }
+    let e = match ADX_TOE.windows(2).find(|w| cid <= w[1].0) {
+        Some(w) => w[0].1 + (cid - w[0].0) * (w[1].1 - w[0].1) / (w[1].0 - w[0].0),
+        None => cid / ADX_GAMMA - adx_ref_pt(),
+    };
+    10f64.powf(e)
+}
+
 impl LogCurve {
     pub fn name(&self) -> String {
         match self {
@@ -255,6 +357,8 @@ impl LogCurve {
             LogCurve::FLog2 => "Fujifilm F-Log2".into(),
             LogCurve::DaVinciIntermediate => "DaVinci Intermediate".into(),
             LogCurve::AcesCct => "ACEScct".into(),
+            LogCurve::Cineon => "Cineon Film Log".into(),
+            LogCurve::Adx10 => "ACES ADX10".into(),
             LogCurve::Linear => "Linear".into(),
         }
     }
@@ -337,6 +441,8 @@ impl LogCurve {
                     (x.log2() + 9.72) / 17.52
                 }
             }
+            LogCurve::Cineon => cineon_encode(x),
+            LogCurve::Adx10 => adx_encode(x),
             LogCurve::Linear => x,
         }
     }
@@ -416,6 +522,8 @@ impl LogCurve {
                     2f64.powf(y * 17.52 - 9.72)
                 }
             }
+            LogCurve::Cineon => cineon_decode(y),
+            LogCurve::Adx10 => adx_decode(y),
             LogCurve::Linear => y,
         }
     }

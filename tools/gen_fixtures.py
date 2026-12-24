@@ -20,6 +20,7 @@ from colour.models import (
     log_encoding_ARRILogC4,
     log_encoding_CanonLog2,
     log_encoding_CanonLog3,
+    log_encoding_Cineon,
     log_encoding_FLog,
     log_encoding_FLog2,
     log_encoding_Log3G10,
@@ -45,6 +46,7 @@ CURVES = {
     "flog2": log_encoding_FLog2,
     "davinci_intermediate": oetf_DaVinciIntermediate,
     "acescct": log_encoding_ACEScct,
+    "cineon": log_encoding_Cineon,
 }
 for ei in [160, 200, 250, 320, 400, 500, 640, 800, 1000, 1280, 1600]:
     CURVES[f"arri_logc3_ei{ei}"] = (lambda e: lambda x: log_encoding_ARRILogC3(x, EI=e))(ei)
@@ -67,6 +69,20 @@ GAMUTS = {
     "p3_dci": "DCI-P3",
     "rec2020": "ITU-R BT.2020",
 }
+
+
+def adx10_to_aces(code):
+    """AMPAS aces-dev v1.3, ACEScsc.Academy.ADX10_to_ACES.ctl, line by line (code: 0-1)."""
+    cdd_to_cid = np.array([[0.75573, 0.05901, 0.16134], [0.22197, 0.96928, 0.07406], [0.02230, -0.02829, 0.76460]])
+    exp_to_aces = np.array([[0.72286, 0.11923, 0.01427], [0.12630, 0.76418, 0.08213], [0.15084, 0.11659, 0.90359]])
+    lut = np.array([[-0.19, -6.0], [0.01, -2.721718645], [0.028, -2.521718645], [0.054, -2.321718645],
+                    [0.095, -2.121718645], [0.145, -1.921718645], [0.22, -1.721718645], [0.3, -1.521718645],
+                    [0.4, -1.321718645], [0.5, -1.121718645], [0.6, -0.926545676714876]])
+    ref_pt = (7120.0 - 1520.0) / 8000.0 * (100.0 / 55.0) - np.log10(0.18)
+    cdd = (np.asarray(code) * 1023.0 - 95.0) / 500.0
+    cid = cdd @ cdd_to_cid  # mult_f3_f33: row vector times matrix
+    log_e = np.where(cid <= 0.6, np.interp(cid, lut[:, 0], lut[:, 1]), 100.0 / 55.0 * cid - ref_pt)
+    return (10.0**log_e) @ exp_to_aces
 
 
 def main():
@@ -125,6 +141,9 @@ def main():
         de.append({"xyz1": a.tolist(), "xyz2": b.tolist(), "white": d65_100.tolist(),
                    "lab1": la.tolist(), "de2000": float(colour.delta_E(la, lb, method="CIE 2000"))})
     out["delta_e_2000"] = de
+
+    adx = np.random.default_rng(10).uniform(0.05, 1.0, (40, 3)).tolist() + [[v] * 3 for v in (0.1, 445 / 1023, 0.7, 1.0)]
+    out["adx10_to_aces"] = [[c, adx10_to_aces(c).tolist()] for c in adx]
 
     rec2020 = colour.RGB_COLOURSPACES["ITU-R BT.2020"]
     itp = []

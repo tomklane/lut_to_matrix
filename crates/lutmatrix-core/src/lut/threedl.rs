@@ -1,6 +1,6 @@
 //! `.3dl` reader (Autodesk Lustre / Flame style).
 //!
-//! Layout: optional `3DMESH` / `Mesh <inBits> <outBits>` header (Lustre), a line of
+//! Layout: optional `3DLUTSIZE N` (some `.dat` files), optional `3DMESH` / `Mesh <inBits> <outBits>` header (Lustre), a line of
 //! N input shaper values (integers in input bit depth), then N³ integer triples with
 //! **blue varying fastest**. Output bit depth comes from the `Mesh` line, or is
 //! inferred from the largest value (≤1 → float, else 10/12/14/16-bit).
@@ -27,7 +27,7 @@ pub fn parse_3dl(text: &str) -> Result<Lut, LutError> {
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("3dmesh") || lower.starts_with("lut8") || lower.starts_with("gamma") {
+        if lower.starts_with("3dmesh") || lower.starts_with("3dlutsize") || lower.starts_with("lut8") || lower.starts_with("gamma") {
             continue;
         }
         if lower.starts_with("mesh") {
@@ -103,6 +103,17 @@ mod tests {
     use super::*;
     use crate::lut::Interpolation;
     use crate::math::Vec3;
+
+    #[test]
+    fn skips_a_3dlutsize_line() {
+        let mut s = String::from("\n3DLUTSIZE 2\n\n");
+        for i in 0..8 {
+            s += &format!("{} {} {}\n", i / 4, i / 2 % 2, i % 2);
+        }
+        let l = parse_3dl(&s).unwrap();
+        let v = l.apply(&Vec3::new(0.2, 0.5, 0.9), Interpolation::Tetrahedral);
+        assert!((v.x - 0.2).abs() < 1e-9 && (v.z - 0.9).abs() < 1e-9);
+    }
 
     #[test]
     fn parses_identity_3dl() {

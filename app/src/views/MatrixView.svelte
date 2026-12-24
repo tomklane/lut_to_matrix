@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type Gamut, type InputSpace } from "../lib/api";
+  import { api, type CineonGamut, type Gamut, type InputSpace } from "../lib/api";
   import { app, cameraName, DI_INPUT, fmt, metricLabel } from "../lib/state.svelte";
   import { baseName, copyText, dirName, joinPath, openFile, saveFile, LUT_FILTER } from "../lib/platform";
   import Segmented from "../lib/ui/Segmented.svelte";
@@ -43,6 +43,9 @@
   }
   function setEi(ei: number) {
     if (app.input) app.input = { ...app.input, arri_ei: ei };
+  }
+  function setCineonGamut(g: CineonGamut) {
+    if (app.input) app.input = { ...app.input, cineon_gamut: g };
   }
   function resetDetected() {
     if (app.lut) {
@@ -130,6 +133,19 @@
             <div class="value">
               <select value={app.input.arri_ei} onchange={(e) => setEi(Number(e.currentTarget.value))} aria-label="ARRI EI">
                 {#each cat.arri_eis as ei (ei)}<option value={ei}>EI {ei}</option>{/each}
+              </select>
+            </div>
+          </div>
+        {/if}
+        {#if camera?.has_gamuts}
+          <div class="row">
+            <div class="label" title="Cineon has no primaries of its own. Rec.709 is what Resolve's film looks normally get.">
+              Primaries
+              <div class="sub">What the picture had before Cineon</div>
+            </div>
+            <div class="value">
+              <select value={app.input.cineon_gamut ?? "rec709"} onchange={(e) => setCineonGamut(e.currentTarget.value as CineonGamut)} aria-label="Cineon primaries">
+                {#each cat.cineon_gamuts as [id, name] (id)}<option value={id}>{name}</option>{/each}
               </select>
             </div>
           </div>

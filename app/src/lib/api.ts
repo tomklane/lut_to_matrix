@@ -25,10 +25,13 @@ export type Transfer = { kind: "gamma"; gamma: number } | { kind: "pq"; peak_nit
 export type Confidence = "high" | "medium" | "low" | "none";
 export type Metric = "auto" | "delta_e2000" | "delta_e_itp";
 
+export type CineonGamut = "rec709" | "p3_d65" | "rec2020" | "da_vinci_wide_gamut" | "arri_wide_gamut3";
 export interface InputSpace {
   id: CameraId;
   arri_ei: number;
   white_cat: Cat;
+  /** Primaries of a Cineon input (absent in older presets: rec709). */
+  cineon_gamut?: CineonGamut;
 }
 export interface OutputSpace {
   gamut: Gamut;
@@ -186,11 +189,14 @@ export interface CameraEntry {
   name: string;
   gamut_name: string;
   has_ei: boolean;
+  /** Cineon: the primaries are a choice. */
+  has_gamuts: boolean;
 }
 export interface Catalog {
   cameras: CameraEntry[];
   gamuts: [Gamut, string][];
   arri_eis: number[];
+  cineon_gamuts: [CineonGamut, string][];
   pq_peaks: number[];
 }
 export interface AppInfo {

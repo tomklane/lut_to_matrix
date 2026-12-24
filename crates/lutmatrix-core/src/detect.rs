@@ -1,7 +1,15 @@
 //! Guess a LUT's input (camera log) and output (display) spaces.
 //!
-//! Evidence comes from the filename, the TITLE line and comments, scored with the
-//! keyword tables in `spaces::camera` and below. Two cheap data checks add to it:
+//! Evidence comes from the filename, the TITLE line and the header's comments, scored with
+//! the keyword tables in `spaces::camera` and below. **Which side** a space is on counts
+//! (DECISIONS.md D62):
+//! - header lines that name it ("Input: Cineon Log", "Display: DCI-P3, Gamma 2.6") count
+//!   double, for that side only;
+//! - "X to Y" (file names, titles, "Gamma : Canon Log 2 to Cineon") puts X on the input and
+//!   Y on the output side;
+//! - anything else counts for either.
+//!
+//! Two cheap data checks add to it:
 //! - **Gray probe:** each candidate camera space's 18% gray is pushed through the
 //!   LUT; a candidate whose gray lands near display middle gray gains a little
 //!   evidence. This catches e.g. a LogC4 LUT mislabelled LogC3 (≈1.6 stops apart).
@@ -12,6 +20,8 @@
 
 use regex::Regex;
 use serde::Serialize;
+
+use std::sync::OnceLock;
 
 use crate::lut::{Interpolation, Lut};
 use crate::math::Vec3;
@@ -71,35 +81,146 @@ impl Detection {
     }
 }
 
+/// What a LUT's name and header say, by side.
+#[derive(Default)]
+struct Sides {
+    /// Header lines that name the input or the output.
+    said_in: Vec<String>,
+    said_out: Vec<String>,
+    /// Left and right of a "to".
+    left: Vec<String>,
+    right: Vec<String>,
+    /// Everything else.
+    any: Vec<String>,
+}
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
+}
+
+/// Splits a header line at its "Input:", "Output colour space =", "Display:"… labels:
+/// the text before the first, then (is an input, value) for each.
+fn labelled(line: &str) -> (String, Vec<(bool, String)>) {
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let label = re(
+        &LABEL,
+        r"(?i)(?:^|[\s,;|/(\[])((?:lut[ _]?)?(input|source|src|from|in|output|display|target|destination|dest|monitor|out|to)(?:[ _\-]?(?:colou?r[ _\-]?space|space|gamut|gamma|primaries|transfer(?:[ _\-]?function)?|curve|encoding|eotf|oetf|log|format|descriptor|device|profile|camera))*)\s*[:=]",
+    );
+    let found: Vec<_> = label.captures_iter(line).collect();
+    let Some(first) = found.first() else { return (line.to_string(), vec![]) };
+    let mut out = Vec::new();
+    for (i, c) in found.iter().enumerate() {
+        let end = found.get(i + 1).map_or(line.len(), |n| n.get(0).unwrap().start());
+        let input = matches!(c[2].to_ascii_lowercase().as_str(), "input" | "source" | "src" | "from" | "in");
+        out.push((input, line[c.get(0).unwrap().end()..end].trim().to_string()));
+    }
+    (line[..first.get(0).unwrap().start()].trim().to_string(), out)
+}
+
+/// "X to Y", "X->Y", "XToY" → (X, Y), when Y names a space this app knows. With several,
+/// the input is before the first and the output after the last. "LumToZero" and white moves
+/// ("D65toD60") name no space, so they don't split.
+fn split_to(s: &str) -> Option<(String, String)> {
+    static TO: OnceLock<Regex> = OnceLock::new();
+    // A "to" between separators, an arrow, or a camel-case "To".
+    let to = re(&TO, r"(?i:[\s_\-.]+to[\s_\-.]+)|\s*(?:->|=>|→)\s*|To");
+    let camel = |m: &regex::Match| {
+        let (a, b) = (s[..m.start()].chars().next_back(), s[m.end()..].chars().next());
+        a.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && b.is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    };
+    let cuts: Vec<(usize, usize)> = to.find_iter(s).filter(|m| m.as_str() != "To" || camel(m)).map(|m| (m.start(), m.end())).collect();
+    let ends = cuts.iter().skip(1).map(|c| c.0).chain([s.len()]);
+    let valid: Vec<(usize, usize)> = cuts.iter().zip(ends).filter(|(c, end)| names_a_space(&s[c.1..*end])).map(|(c, _)| *c).collect();
+    Some((s[..valid.first()?.0].to_string(), s[valid.last()?.1..].to_string()))
+}
+
+fn names_a_space(s: &str) -> bool {
+    let t = Text::new([s]);
+    CAMERA_SPACES.iter().map(|c| t.score(c.keywords).0).any(|v| v >= 1.0)
+        || GAMUT_KEYWORDS.iter().map(|k| t.score(k.1).0).any(|v| v >= 1.5)
+        || TRANSFER_KEYWORDS.iter().map(|k| t.score(k.1).0).any(|v| v >= 1.5)
+}
+
+impl Sides {
+    fn new(lut: &Lut) -> Sides {
+        let mut s = Sides::default();
+        if let Some(f) = &lut.filename {
+            // Without the extension.
+            s.add(f.rsplit_once('.').map_or(f.as_str(), |(a, _)| a), None);
+        }
+        for line in lut.title.iter().chain(&lut.comments) {
+            let (before, found) = labelled(line);
+            s.add(&before, None);
+            for (input, value) in found {
+                s.add(&value, Some(input));
+            }
+        }
+        s
+    }
+
+    /// `said`: the header names the side (true: input).
+    fn add(&mut self, text: &str, said: Option<bool>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        match (split_to(text), said) {
+            // "Input: LogC3 to Rec.709" names both.
+            (Some((a, b)), Some(_)) => {
+                self.said_in.push(a);
+                self.said_out.push(b);
+            }
+            (Some((a, b)), None) => {
+                self.left.push(a);
+                self.right.push(b);
+            }
+            (None, Some(true)) => self.said_in.push(text.into()),
+            (None, Some(false)) => self.said_out.push(text.into()),
+            (None, None) => self.any.push(text.into()),
+        }
+    }
+}
+
+/// Keyword evidence for one side.
+struct Evidence {
+    /// Header lines for this side (counted double), and names on it or on no side.
+    said: Text,
+    side: Text,
+}
+
+impl Evidence {
+    fn new(said: &[String], side: &[String], any: &[String]) -> Evidence {
+        Evidence { said: Text::new(said), side: Text::new(side.iter().chain(any)) }
+    }
+
+    fn score(&self, kws: &[Keyword]) -> (f64, Vec<String>) {
+        let (a, wa) = self.said.score(kws);
+        let (b, wb) = self.side.score(kws);
+        let why = wa.into_iter().map(|w| format!("{w} in the file's own input/output info"));
+        (2.0 * a + b, why.chain(wb.into_iter().map(|w| format!("{w} in name/metadata"))).collect())
+    }
+}
+
 /// Normalised text forms used for matching.
 struct Text {
     lower: String,
-    /// lower-case, only [a-z0-9]: "ARRI_LogC4-to-Gamma24" → "arrilogc4togamma24"
+    /// lower-case, only [a-z0-9], pieces apart: "ARRI_LogC4-to-Gamma24" → "arrilogc4togamma24"
     squashed: String,
     tokens: Vec<String>,
 }
 
 impl Text {
-    fn new(lut: &Lut) -> Self {
-        let mut s = String::new();
-        if let Some(f) = &lut.filename {
-            // drop the extension
-            let stem = f.rsplit_once('.').map(|(a, _)| a).unwrap_or(f);
-            s.push_str(stem);
-            s.push(' ');
+    fn new<S: AsRef<str>>(pieces: impl IntoIterator<Item = S>) -> Self {
+        let mut lower = String::new();
+        // Pieces stay apart, so no keyword forms across two of them.
+        let mut squashed = String::new();
+        for p in pieces {
+            // "davinci3d" is Resolve's export-format name, not a colour space.
+            let p = p.as_ref().to_lowercase().replace("davinci3d", " ").replace("generated by resolve", " ");
+            squashed.extend(p.chars().filter(|c| c.is_ascii_alphanumeric()));
+            squashed.push(' ');
+            lower.push_str(&p);
+            lower.push(' ');
         }
-        if let Some(t) = &lut.title {
-            s.push_str(t);
-            s.push(' ');
-        }
-        for c in &lut.comments {
-            s.push_str(c);
-            s.push(' ');
-        }
-        let lower = s.to_lowercase();
-        // "davinci3d" is Resolve's export-format name, not a colour space.
-        let lower = lower.replace("davinci3d", " ").replace("generated by resolve", " ");
-        let squashed: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         let tokens = lower
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|t| !t.is_empty())
@@ -157,7 +278,7 @@ static GAMUT_KEYWORDS: &[(DisplayGamut, &[Keyword])] = &[
         DisplayGamut::P3D65,
         &[kw("p3d65", 5.0), kw("d65p3", 5.0), kw("displayp3", 4.0), kwu("p3", 1.5, &["dci", "d60"])],
     ),
-    (DisplayGamut::P3Dci, &[kw("p3dci", 5.0), kw("dcip3", 5.0), kwu("dci", 3.0, &["d65"])]),
+    (DisplayGamut::P3Dci, &[kw("p3dci", 5.0), kwu("dcip3", 5.0, &["dcip3d65", "p3dcid65"]), kwu("dci", 3.0, &["d65"])]),
     (
         DisplayGamut::Rec2020,
         &[
@@ -180,7 +301,7 @@ enum Tf {
 }
 
 static TRANSFER_KEYWORDS: &[(Tf, &[Keyword])] = &[
-    (Tf::Pq, &[kw("st2084", 5.0), kw("smpte2084", 5.0), kw("2084", 4.0), kw("=pq", 4.0), kw("hdr10", 3.0)]),
+    (Tf::Pq, &[kw("st2084", 5.0), kw("smpte2084", 5.0), kw("2084", 4.0), kw("=pq", 4.0), kw("pqp3", 4.0), kw("pqrec2020", 4.0), kw("pqxyz", 4.0), kw("hdr10", 3.0)]),
     (Tf::G24, &[kw("gamma24", 5.0), kw("=g24", 3.0), kw("709g24", 3.0), kw("bt1886", 4.0), kw("1886", 3.0)]),
     (Tf::G26, &[kw("gamma26", 5.0), kw("=g26", 3.0)]),
     (Tf::G22, &[kw("gamma22", 5.0), kw("=g22", 3.0), kw("709g22", 3.0), kw("srgb", 2.0)]),
@@ -221,6 +342,59 @@ fn rank<T: Copy>(mut scored: Vec<(T, f64, Vec<String>)>, default: T, what: &str)
     Guess { value: best.0, confidence, certainty, reasons: best.2.clone(), alternatives }
 }
 
+/// Scores as given, or, when nothing scored, the other side's at half.
+fn or_other_side<T: Copy>(scored: Vec<(T, f64, Vec<String>)>, other: impl Fn(T) -> (f64, Vec<String>)) -> Vec<(T, f64, Vec<String>)> {
+    if scored.iter().any(|s| s.1 > 0.0) {
+        return scored;
+    }
+    scored
+        .into_iter()
+        .map(|(v, ..)| {
+            let (s, why) = other(v);
+            (v, 0.5 * s, why.into_iter().map(|w| format!("{w} on the input side of the name")).collect())
+        })
+        .collect()
+}
+
+/// What the name and header say about the input that the user should know.
+fn input_notes(sides: &Sides, from: &Evidence, to: &Evidence, known: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    let best = |f: &dyn Fn(&[Keyword]) -> f64| {
+        let v: Vec<(&str, f64)> = CAMERA_SPACES.iter().map(|c| (c.name, f(c.keywords))).filter(|v| v.1 >= 2.0).collect();
+        v.into_iter().fold(None, |m: Option<(&str, f64)>, v| if m.is_none_or(|m| v.1 > m.1) { Some(v) } else { m })
+    };
+    // The header against the file name.
+    if let (Some(a), Some(b)) = (best(&|k| from.said.score(k).0), best(&|k| from.side.score(k).0)) {
+        if a.0 != b.0 {
+            notes.push(format!("The header says the input is {}, the name says {}: using the header.", a.0, b.0));
+        }
+    }
+    // An input the header names but the app doesn't know.
+    let plain = |s: &&String| {
+        let l = s.to_lowercase();
+        l.chars().any(|c| c.is_ascii_alphabetic()) && !["floating", "range", "point", "bit", "full", "legal", "size", "mesh"].iter().any(|w| l.contains(w))
+    };
+    // "Look_DciP3_Profile_To_…" names a look's own profile, not its input.
+    let left_is_display = sides.left.iter().any(|l| names_a_space(l) && !["look", "profile"].iter().any(|w| l.to_lowercase().contains(w)));
+    if !known {
+        if let Some(s) = sides.said_in.iter().find(plain) {
+            notes.push(format!("The file says its input is “{}”, which isn't in the input list: choose the closest.", s.trim()));
+        } else if left_is_display {
+            notes.push("The name puts a display space on the input side; this app expects a log or scene-linear input.".into());
+        }
+    }
+    if from.said.has("adx16") || from.side.has("adx16") {
+        notes.push("The name says ADX16, whose codes are scaled differently from ADX10: not supported as an input.".into());
+    }
+    // The output is a log space: not a look for a display.
+    let out = |k: &[Keyword]| to.said.score(k).0 + Text::new(&sides.right).score(k).0;
+    let display = GAMUT_KEYWORDS.iter().map(|g| out(g.1)).fold(0.0, f64::max) + TRANSFER_KEYWORDS.iter().map(|t| out(t.1)).fold(0.0, f64::max);
+    if let (Some(o), true) = (best(&out), display < 1.5) {
+        notes.push(format!("The output looks like {}, a log space and not a display: matching a look to it won't mean much.", o.0));
+    }
+    notes
+}
+
 /// Gray probe for one input/output pairing.
 pub fn gray_probe(lut: &Lut, input: &InputSpace, output: &OutputSpace, interp: Interpolation) -> GrayProbe {
     let code = input.curve().encode(0.18);
@@ -238,33 +412,46 @@ pub fn gray_probe(lut: &Lut, input: &InputSpace, output: &OutputSpace, interp: I
 }
 
 pub fn detect(lut: &Lut) -> Detection {
-    let text = Text::new(lut);
+    let sides = Sides::new(lut);
+    // Everything, for settings no side changes (peak, diffuse white, EI, ranges).
+    let all = || lut.filename.iter().map(|f| f.rsplit_once('.').map_or(f.as_str(), |(a, _)| a)).chain(lut.title.iter().chain(&lut.comments).map(String::as_str));
+    let text = Text::new(all());
+    let from = Evidence::new(&sides.said_in, &sides.left, &sides.any);
+    let to = Evidence::new(&sides.said_out, &sides.right, &sides.any);
+    // Used when the output side says nothing ("P3D65_look_to_PQ"): the other side, at half.
+    let other = Text::new(&sides.left);
+    let out_score = |kws: &[Keyword]| to.score(kws);
     let mut notes = Vec::new();
 
     // ---------------- output gamut ----------------
     let gamut_scored: Vec<_> = GAMUT_KEYWORDS
         .iter()
         .map(|(g, kws)| {
-            let (s, why) = text.score(kws);
-            (*g, s, why.into_iter().map(|w| format!("{w} in name/metadata")).collect())
+            let (s, why) = out_score(kws);
+            (*g, s, why)
         })
         .collect();
+    let gamut_scored = or_other_side(gamut_scored, |g| other.score(GAMUT_KEYWORDS.iter().find(|k| k.0 == g).unwrap().1));
     let output_gamut = rank(gamut_scored, DisplayGamut::Rec709, "display gamut");
 
     // ---------------- output transfer ----------------
     let bare_gamma = |a: char, b: char| {
         Regex::new(&format!(r"(?:^|[^0-9.]){a}[.\-]{b}(?:$|[^0-9.])"))
             .unwrap()
-            .is_match(&text.lower)
+            .is_match(&format!("{} {}", to.said.lower, to.side.lower))
     };
     let (_, out_max) = lut.output_extent();
     let mut tf_scored: Vec<(Tf, f64, Vec<String>)> = TRANSFER_KEYWORDS
         .iter()
         .map(|(t, kws)| {
-            let (s, why) = text.score(kws);
-            (*t, s, why.into_iter().map(|w| format!("{w} in name/metadata")).collect::<Vec<_>>())
+            let (s, why) = out_score(kws);
+            (*t, s, why)
         })
         .collect();
+    if output_gamut.confidence != Confidence::None {
+        // Only a name without any output transfer falls back to its other side.
+        tf_scored = or_other_side(tf_scored, |t| other.score(TRANSFER_KEYWORDS.iter().find(|k| k.0 == t).unwrap().1));
+    }
     for (tf, a, b) in [(Tf::G22, '2', '2'), (Tf::G24, '2', '4'), (Tf::G26, '2', '6')] {
         if bare_gamma(a, b) {
             let e = tf_scored.iter_mut().find(|e| e.0 == tf).unwrap();
@@ -324,12 +511,12 @@ pub fn detect(lut: &Lut) -> Detection {
     let mut cam_scored: Vec<(InputSpace, f64, Vec<String>)> = CAMERA_SPACES
         .iter()
         .map(|cs| {
-            let (s, why) = text.score(cs.keywords);
+            let (s, why) = from.score(cs.keywords);
             let mut input = InputSpace::new(cs.id);
             if let (LogCurve::ArriLogC3 { .. }, Some(ei)) = (cs.curve, ei) {
                 input.arri_ei = ei;
             }
-            (input, s, why.into_iter().map(|w| format!("{w} in name/metadata")).collect())
+            (input, s, why)
         })
         .collect();
     let any_text = cam_scored.iter().any(|c| c.1 > 0.0);
@@ -355,6 +542,7 @@ pub fn detect(lut: &Lut) -> Detection {
         }
     }
     let mut input = rank(cam_scored, InputSpace::new(CameraSpaceId::ArriLogC4Awg4), "camera");
+    notes.extend(input_notes(&sides, &from, &to, any_text));
     if !any_text {
         input.confidence = Confidence::None;
         input.reasons.insert(
@@ -413,6 +601,13 @@ fn detect_pq_peak(text: &Text, out_max: f64) -> (f64, String) {
             if (100.0..=10000.0).contains(&v) {
                 return (v, format!("peak {v:.0} nits from name"));
             }
+        }
+    }
+    // "HDR_150-1000": diffuse white and peak.
+    let pair = Regex::new(r"(?:hdr(?:2xy|xy2)?|pqp3d65|pqrec2020)[\s_\-](\d{2,4})-(\d{3,5})(?:$|[^0-9])").unwrap();
+    if let Some(v) = pair.captures(&text.lower).and_then(|c| c[2].parse::<f64>().ok()) {
+        if (100.0..=10000.0).contains(&v) {
+            return (v, format!("peak {v:.0} nits from “white-peak” in name"));
         }
     }
     let k = Regex::new(r"(?:2084|pq|hdr)[\s_\-]*(\d{1,2}(?:\.\d)?)k(?:$|[^a-z0-9])").unwrap();
@@ -497,6 +692,115 @@ mod tests {
         for (name, want) in cases {
             assert_eq!(detect(&named(name)).input.value.id, want, "{name}");
         }
+    }
+
+    fn with_header(name: &str, header: &[&str]) -> Lut {
+        Lut { comments: header.iter().map(|s| s.to_string()).collect(), ..named(name) }
+    }
+
+    /// Resolve's film looks say it all in the header.
+    #[test]
+    fn labelled_headers() {
+        for (name, display, gamut, gamma) in [
+            ("DCI-P3 Kodak 2383 D65.cube", "Display: DCI-P3, Gamma 2.6", DisplayGamut::P3Dci, 2.6),
+            ("Rec709 Fujifilm 3513DI D55.cube", "Display: ITU-Rec.709, Gamma 2.4", DisplayGamut::Rec709, 2.4),
+            ("renamed.cube", "Display: DCI-P3, Gamma 2.6", DisplayGamut::P3Dci, 2.6),
+        ] {
+            let d = detect(&with_header(
+                name,
+                &[
+                    "Resolve Film Look LUT",
+                    "Input: Cineon Log",
+                    ": floating point data (range 0.0 - 1.0)",
+                    "Output: Kodak 2383 film stock 'look' with D65 White Point",
+                    ": floating point data (range 0.0 - 1.0)",
+                    display,
+                ],
+            ));
+            assert_eq!((d.input.value.id, d.input.confidence), (CameraSpaceId::CineonFilmLog, Confidence::High), "{name}");
+            assert_eq!((d.output_gamut.value, d.output_gamut.confidence), (gamut, Confidence::High), "{name}: {:?}", d.output_gamut);
+            assert_eq!(d.output_transfer.value, DisplayTransfer::Gamma { gamma });
+            assert!(d.notes.is_empty(), "{:?}", d.notes);
+        }
+        // Other ways to write it: one line, "=", colour space / gamma on their own lines.
+        for header in [
+            &["Input: ARRI LogC4 / AWG4 | Output: P3-D65 / ST2084"][..],
+            &["INPUT_COLORSPACE = LogC4, OUTPUT_COLORSPACE = P3-D65 PQ"],
+            &["Source Gamut: AWG4", "Source Gamma: LogC4", "Target Gamut: P3-D65", "Target Gamma: PQ"],
+            &["inputDescriptor: LogC4", "outputDescriptor: P3-D65 ST2084"],
+        ] {
+            let d = detect(&with_header("look.cube", header));
+            assert_eq!(d.input.value.id, CameraSpaceId::ArriLogC4Awg4, "{header:?}");
+            assert_eq!(d.output_gamut.value, DisplayGamut::P3D65, "{header:?}");
+            assert!(d.output_transfer.value.is_hdr(), "{header:?}");
+        }
+        // The header wins over the name, and says so.
+        let d = detect(&with_header("LogC3_look.cube", &["Input: S-Log3 / S-Gamut3.Cine", "Output: Rec.709"]));
+        assert_eq!(d.input.value.id, CameraSpaceId::SonySLog3SGamut3Cine);
+        assert!(d.notes.iter().any(|n| n.contains("using the header")), "{:?}", d.notes);
+        // An input the app has no entry for is reported, not guessed at.
+        let d = detect(&with_header("look.cube", &["Input: Panalog", "Output: Rec.709"]));
+        assert_eq!(d.input.confidence, Confidence::None);
+        assert!(d.notes.iter().any(|n| n.contains("“Panalog”")), "{:?}", d.notes);
+    }
+
+    /// "X to Y": X is the input, Y the output.
+    #[test]
+    fn sides_of_to() {
+        let d = detect(&with_header("wide.cube", &["Gamut : Cinema Gamut to BT.709", "Gamma : Canon Log 2 to Wide DR", "Range : Full in / Full out"]));
+        assert_eq!(d.input.value.id, CameraSpaceId::CanonLog2CinemaGamut);
+        assert_eq!(d.output_gamut.value, DisplayGamut::Rec709);
+        // Log out: the output's space isn't taken for the input, and is pointed out.
+        for (name, want) in [
+            ("CanonLog2_10-to-Cineon_FF.cube", CameraSpaceId::CanonLog2CinemaGamut),
+            ("SonySLog3SGamut3Cine_to_ARRILogC3.cube", CameraSpaceId::SonySLog3SGamut3Cine),
+            ("REDLog3G10WGRGB_to_ADX.cube", CameraSpaceId::RedLog3G10Rwg),
+            ("SLog3SGamut3CineToLogC4.cube", CameraSpaceId::SonySLog3SGamut3Cine),
+        ] {
+            let d = detect(&named(name));
+            assert_eq!(d.input.value.id, want, "{name}");
+            assert!(d.input.confidence >= Confidence::Medium, "{name}");
+            assert!(d.notes.iter().any(|n| n.contains("a log space")), "{name}: {:?}", d.notes);
+        }
+        let d = detect(&named("Rec709_to_ACEScct.cube"));
+        assert_eq!(d.input.confidence, Confidence::None);
+        assert!(d.notes.iter().any(|n| n.contains("display space on the input side")), "{:?}", d.notes);
+        // Black handling and white moves are not a "to"; the last display is the output.
+        let d = detect(&named("AlexaV3_LogC2Video_Rec709_Profile_To_DciP3_2-6_G1_D65toD60_Bradford_LumToZero.cube"));
+        assert_eq!(d.input.value.id, CameraSpaceId::ArriLogC3Awg3);
+        assert_eq!(d.output_gamut.value, DisplayGamut::P3Dci);
+        assert_eq!(d.output_transfer.value, DisplayTransfer::Gamma { gamma: 2.6 });
+        let d = detect(&named("LogC34_Look1_To_DciP3_D65_2-6_LumToZero.cube"));
+        assert_eq!((d.output_gamut.value, d.output_gamut.confidence), (DisplayGamut::P3D65, Confidence::High));
+    }
+
+    #[test]
+    fn large_format_is_not_f_log() {
+        let d = detect(&named("ASC_LF_LogC_RmpP3_ff.cube"));
+        assert_eq!(d.input.value.id, CameraSpaceId::ArriLogC3Awg3);
+    }
+
+    #[test]
+    fn pq_run_into_the_gamut() {
+        for name in ["show_LogC_PQP3D65_HDR_150-1000.cube", "LogC33_Look1_To_DciP3_2-6_G1_LumToZero_PQP3D65_HDR2xy_150-1000.cube"] {
+            let d = detect(&named(name));
+            assert_eq!(d.output_gamut.value, DisplayGamut::P3D65, "{name}");
+            assert_eq!(d.output_transfer.value, DisplayTransfer::Pq { peak_nits: 1000.0 }, "{name}");
+        }
+        let d = detect(&named("Look1_Vision_DciP3_Profile_To_Rec709_2-4_G1.dat"));
+        assert_eq!(d.output_gamut.value, DisplayGamut::Rec709);
+        assert!(d.notes.is_empty(), "a look's own profile is not its input: {:?}", d.notes);
+    }
+
+    #[test]
+    fn film_logs() {
+        let d = detect(&named("Cineon_look_Rec709.cube"));
+        assert_eq!((d.input.value.id, d.input.confidence), (CameraSpaceId::CineonFilmLog, Confidence::High));
+        for name in ["ADX10_to_P3D65.cube", "ADX_look_Rec709.cube"] {
+            assert_eq!(detect(&named(name)).input.value.id, CameraSpaceId::Adx10, "{name}");
+        }
+        let d = detect(&named("ADX16_to_Rec709.cube"));
+        assert!(d.notes.iter().any(|n| n.contains("ADX16")), "{:?}", d.notes);
     }
 
     #[test]

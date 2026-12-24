@@ -5,7 +5,7 @@ pub mod curves;
 pub mod display;
 pub mod gamuts;
 
-pub use camera::{camera_space, CameraSpace, CameraSpaceId, InputSpace, CAMERA_SPACES};
+pub use camera::{camera_space, CameraSpace, CameraSpaceId, CineonGamut, InputSpace, CAMERA_SPACES};
 pub use curves::LogCurve;
 pub use display::{DisplayGamut, DisplayTransfer, OutputSpace};
 

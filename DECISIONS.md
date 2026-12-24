@@ -1138,3 +1138,33 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   noise over the cap, then error is kept, so it can't get worse. Same LUTs: 0.16–0.28 (19 runs,
   the two worst cases 0.16 and 0.22).
 - Only fits that fold (or exceed a noise cap) take longer, up to about twice the guard's time.
+
+## D61 — Cineon film log and ADX10 as inputs (user request 2026-12-24)
+- **Cineon:** Kodak's 10-bit printing density: 0.002 density per code, negative gamma 0.6,
+  white 685, black 95, black offset removed. 18% gray is code 0.457. Checked against
+  colour-science, and it is the curve behind Resolve's own "Cineon Log" tables.
+- Cineon defines no primaries. They are what the picture had when it was converted, so they
+  are a setting: Rec.709 by default (the usual feed for Resolve's film looks), P3-D65,
+  Rec.2020, DaVinci WG or ARRI WG3. All fits depend on it.
+- **ADX10:** the Academy's transform to ACES (aces-dev 1.0.3, `ADX10_to_ACES.ctl`): density,
+  channel crosstalk, the toe table, exposure, then its matrix to AP0. The inverse is used to
+  feed the LUT. Checked against values computed from the CTL, colours included.
+- Below code 0 (Cineon) and in the ADX toe's end both curves go on along their tangent, so they
+  can be inverted everywhere.
+- ADX16 has another scale and is not supported; a name that says ADX16 gets a note.
+- Some facilities' "FilmLog" is not Cineon (e.g. LogC3 with extra saturation), so that word
+  alone doesn't select it.
+- Not offered as chart still encodings: a chart still is a camera picture.
+
+## D62 — Reading input and output from the LUT's text (user request 2026-12-24)
+- Labelled header lines ("Input:", "Source Gamut:", "Display:", "Output:", "inputDescriptor:")
+  count for their own side only and twice as much as other evidence.
+- "X to Y" in a name, title or comment (also "To" in camel case, or an arrow) puts X on the
+  input side and Y on the output side, but only when the right side names a known space:
+  "LumToZero" and "D65toD60" don't split a name. The last such "to" gives the output.
+- Anything else counts for either side, as before. The gray probe still decides between
+  close candidates, and lowers the confidence when it disagrees.
+- `.cube` keywords the reader doesn't know are kept as text for this, instead of being lost.
+- When the text names an input that isn't supported, no input is claimed from the output side:
+  the confidence drops to "low" or "none" and the user chooses.
+- Checked by hand on the user's own library: 44 files and 73 more names.

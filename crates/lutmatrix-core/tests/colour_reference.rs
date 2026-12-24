@@ -4,7 +4,7 @@
 use lutmatrix_core::math::{whites, Cat, Mat3, Primaries, Vec3};
 use lutmatrix_core::spaces::curves::ARRI_LOGC3_EIS;
 use lutmatrix_core::spaces::display::{pq_eotf, pq_inverse_eotf};
-use lutmatrix_core::spaces::{davinci, gamuts, LogCurve};
+use lutmatrix_core::spaces::{davinci, gamuts, CameraSpaceId, CineonGamut, InputSpace, LogCurve};
 use serde_json::Value;
 
 fn fixtures() -> Value {
@@ -35,6 +35,7 @@ fn curve_for(key: &str) -> LogCurve {
         "flog2" => LogCurve::FLog2,
         "davinci_intermediate" => LogCurve::DaVinciIntermediate,
         "acescct" => LogCurve::AcesCct,
+        "cineon" => LogCurve::Cineon,
         other => panic!("fixture has unknown curve {other}"),
     }
 }
@@ -81,7 +82,7 @@ fn every_curve_matches_colour_science() {
     let f = fixtures();
     let curves = f["curves"].as_object().unwrap();
     // Every LogC3 EI and every non-ARRI curve must be covered by the fixture.
-    assert_eq!(curves.len(), 11 + ARRI_LOGC3_EIS.len());
+    assert_eq!(curves.len(), 12 + ARRI_LOGC3_EIS.len());
     for (key, rows) in curves {
         let c = curve_for(key);
         for row in rows.as_array().unwrap() {
@@ -116,6 +117,8 @@ fn curve_round_trip_dense() {
         LogCurve::FLog2,
         LogCurve::DaVinciIntermediate,
         LogCurve::AcesCct,
+        LogCurve::Cineon,
+        LogCurve::Adx10,
         LogCurve::Linear,
     ]);
     for c in curves {
@@ -144,6 +147,41 @@ fn curve_round_trip_dense() {
             prev = v;
         }
     }
+}
+
+/// ADX10 decodes as the Academy's CTL, colours included, and encodes back.
+#[test]
+fn adx10_matches_the_academy_transform() {
+    let f = fixtures();
+    let s = InputSpace::new(CameraSpaceId::Adx10);
+    let ap0 = gamuts::AP0.rgb_to_xyz();
+    for row in f["adx10_to_aces"].as_array().unwrap() {
+        let v = |k: usize| -> Vec3 { serde_json::from_value::<[f64; 3]>(row[k].clone()).unwrap().into() };
+        let (code, want) = (v(0), v(1));
+        let lin = s.decode(&code);
+        let aces = ap0.try_inverse().unwrap() * (gamuts::ADX_EXPOSURE.rgb_to_xyz() * lin);
+        // The CTL's matrices are printed to 5 decimals (one column sums to 0.99999).
+        assert!((aces - want).norm() < 2e-5 * want.norm(), "{code:?}: {aces:?} vs {want:?}");
+        assert!((s.encode(&lin) - code).norm() < 1e-12, "{code:?}");
+    }
+    // 18% gray is code 445, and neutral codes are D65 neutrals (after adaptation).
+    let gray = s.decode(&Vec3::repeat(445.0 / 1023.0));
+    assert!((gray - Vec3::repeat(0.18)).norm() < 1e-9);
+    let xyz = s.rgb_to_xyz_d65() * gray;
+    assert!((xyz - whites::D65.to_xyz() * 0.18).norm() < 1e-9);
+}
+
+#[test]
+fn cineon_primaries_are_a_choice() {
+    let mut s = InputSpace::new(CameraSpaceId::CineonFilmLog);
+    assert_eq!(s.name(), "Cineon Film Log / Rec.709");
+    assert!((s.encode(&Vec3::repeat(1.0)) - Vec3::repeat(685.0 / 1023.0)).norm() < 1e-12);
+    assert!((s.decode(&Vec3::repeat(95.0 / 1023.0))).norm() < 1e-12);
+    s.cineon_gamut = CineonGamut::DaVinciWideGamut;
+    assert_eq!(s.rgb_to_xyz_d65(), gamuts::DWG.rgb_to_xyz());
+    // Files saved before the option existed still load.
+    let old: InputSpace = serde_json::from_str(r#"{"id":"arri_log_c4_awg4","arri_ei":800,"white_cat":"Bradford"}"#).unwrap();
+    assert_eq!(old, InputSpace::new(CameraSpaceId::ArriLogC4Awg4));
 }
 
 #[test]
