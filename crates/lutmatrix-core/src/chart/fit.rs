@@ -855,7 +855,7 @@ pub fn fit_chart(patches: &[FitPatch], s: &FitSettings) -> Result<ChartFit, Stri
                 loo.1 += 1;
             }
         }
-        fit.matrix_check = (loo.1 > 0).then(|| loo.0 / loo.1 as f64);
+        fit.matrix_check = (loo.1 > 0).then_some(loo.0 / loo.1 as f64);
     }
     let de_after: Vec<f64> = (0..patches.len()).map(|i| de(&fit, i)).collect();
     if let (Some(c), Some(mc)) = (fit.tps_check, fit.matrix_check) {
