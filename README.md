@@ -43,7 +43,10 @@ your user data folder, not in the app). To uninstall: drag the app to the Trash 
 ## The app
 
 Drop a LUT on the window (or *Open LUT…*). The detected camera input and display output
-appear with how sure the detection is; change them with the pop-up menus. The matrix,
+appear with how sure the detection is (from the text inside the LUT if it has any, such as
+`Input: Cineon Log`, its name, and where it puts gray); change them with the pop-up menus.
+Cineon film log also has a *Primaries* menu: it has none of its own, and Rec.709 is what
+Resolve's film looks normally get. The matrix,
 its error statistics and before/after swatches of every sample update as you change
 anything. *Export DCTL…* writes the DCTL plus .json and .txt matrix files; *Copy Matrix*
 puts the 3×3 on the clipboard. *OpenDRT Match* fits OpenDRT to the LUT and saves the
@@ -313,7 +316,8 @@ Input ids: `arri_log_c3_awg3`, `arri_log_c4_awg4`, `sony_s_log3_s_gamut3`,
 `sony_s_log3_s_gamut3_cine`, `red_log3_g10_rwg`, `canon_log2_cinema_gamut`,
 `canon_log3_cinema_gamut`, `panasonic_v_log_v_gamut`, `bmd_film_gen5`,
 `fuji_f_log_f_gamut`, `fuji_f_log2_f_gamut`, `da_vinci_intermediate_dwg`, `aces_cct_ap1`,
-`aces2065_ap0` (linear ACES2065-1).
+`aces2065_ap0` (linear ACES2065-1), `cineon_film_log` (with `--cineon-gamut rec709`, `p3_d65`,
+`rec2020`, `da_vinci_wide_gamut` or `arri_wide_gamut3`), `adx10`.
 
 ## Tests
 

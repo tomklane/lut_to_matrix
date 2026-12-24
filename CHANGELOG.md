@@ -6,6 +6,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-24
+
+### Added
+- **Cineon Film Log** and **ACES ADX10** as LUT inputs (DECISIONS D61). Cineon has no
+  primaries of its own, so the app shows a *Primaries* menu for it: Rec.709 (default), P3-D65,
+  Rec.2020, DaVinci WG or ARRI WG3; `--cineon-gamut` in the command line.
+- **Input and output are read from the text inside the LUT** (DECISIONS D62): header lines such
+  as `Input: Cineon Log` or `Display: DCI-P3, Gamma 2.6` count for their own side and
+  for more than the file name.
+- Names of the form "X to Y" put X on the input side and Y on the output side, so
+  `ARRILogC_to_Log3G10` is no longer read as a RED input.
+- A note when a LUT's output is a log space, or its input a display space.
+- `.dat` LUTs that start with a `3DLUTSIZE` line.
+
+### Fixed
+- Detection: "LF LogC" (ARRI large format) was taken for Fujifilm F-Log; `PQP3D65` and
+  `HDR_150-1000` in a name now give PQ and its peak.
+- Batch: a print LUT with a Cineon or ADX10 input stays a print, not a full LUT.
+
 ## [0.20.0] - 2026-12-23
 
 ### Added
