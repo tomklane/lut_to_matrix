@@ -440,9 +440,6 @@
     min-height: 34px;
     gap: 4px;
   }
-  .row select {
-    max-width: 230px;
-  }
   .grow {
     flex: 1;
   }
@@ -457,10 +454,7 @@
     user-select: text;
   }
   .file {
-    max-width: 200px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     font-weight: 500;
   }
   .adv summary {

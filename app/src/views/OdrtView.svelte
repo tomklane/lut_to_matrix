@@ -515,9 +515,7 @@
     min-width: 0;
   }
   .bl .sub {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .track {
     height: 10px;

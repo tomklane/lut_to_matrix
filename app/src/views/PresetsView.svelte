@@ -317,10 +317,9 @@
   .name {
     font-weight: 500;
   }
-  .main .sub {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .main .sub,
+  .main .name {
+    overflow-wrap: anywhere;
   }
   .nums {
     text-align: right;

@@ -227,12 +227,16 @@ input[type="number"] {
   right: 0;
   border-top: 0.5px solid var(--separator);
 }
+/* The label takes the room the control leaves and wraps, so long text never pushes a
+   control out of the group (which clips). */
 .row > .label {
-  flex: 0 0 auto;
+  flex: 1 1 0;
   min-width: 108px;
+  overflow-wrap: break-word;
 }
 .row > .value {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
+  overflow-wrap: anywhere;
   display: flex;
   justify-content: flex-end;
   align-items: center;
