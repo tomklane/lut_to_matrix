@@ -219,7 +219,14 @@ lutmatrix chart still.tif --model nodes                      # linear node Gain 
 ```sh
 lutmatrix batch luts/* --check-only          # measure and sort each LUT, name and check the pairs
 lutmatrix batch --negative negs/*.cube --print prints/*.dat --full full/*.dat --save
+lutmatrix batch --print prints/*.dat          # no negatives: each print on its own
 ```
+
+**Prints on their own.** Without negatives (none ticked in the app) each print is matched on
+its own. It is fed the film log it expects: Cineon or ADX10 if its text or name says so, Deluxe
+FilmLog if its text, name or folder says "FilmLog", else Cineon. Set it for all prints with
+*Prints expect* or `--print-input cineon|adx10|film_log`, and Cineon's primaries with
+`--cineon-gamut`.
 
 Each LUT is measured to tell a negative (camera log → film log), a print (film log →
 display) and a full LUT (camera log → display) apart; `-n`/`-p`/`-f` set the list

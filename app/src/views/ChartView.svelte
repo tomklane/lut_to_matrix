@@ -1388,28 +1388,18 @@
     margin-bottom: 18px;
   }
   .cols .row > .label {
-    flex: 1 1 0;
     min-width: 96px;
-  }
-  .cols .row > .value {
-    flex: 0 1 auto;
   }
   .cols .row .sub {
     white-space: normal;
   }
   .name {
-    max-width: 230px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     font-weight: 500;
   }
   .reasons .sub {
     white-space: normal;
     line-height: 1.45;
-  }
-  select {
-    max-width: 260px;
   }
   .row.go {
     min-height: 50px;

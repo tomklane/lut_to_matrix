@@ -140,6 +140,15 @@ struct BatchArgs {
     /// ARRI LogC3 exposure index for the negatives.
     #[arg(long)]
     ei: Option<u16>,
+    /// Prints without negatives run on their own; this is the film log they take: cineon,
+    /// adx10 or film_log (Deluxe FilmLog). Default: what each LUT, its name or its folder
+    /// says, else cineon.
+    #[arg(long)]
+    print_input: Option<String>,
+    /// Primaries of a Cineon print input: rec709 (default), p3_d65, rec2020,
+    /// da_vinci_wide_gamut, arri_wide_gamut3.
+    #[arg(long)]
+    cineon_gamut: Option<String>,
     /// Override the prints' display gamut: rec709, p3_d65, p3_dci, rec2020.
     #[arg(long)]
     gamut: Option<String>,
@@ -586,7 +595,7 @@ fn short_cast(c: &str) -> &'static str {
 
 fn run_batch(a: BatchArgs) -> Result<(), String> {
     use lutmatrix_core::batch::{self, BatchOptions, Full, Negative, Print};
-    use lutmatrix_core::film::{dedupe, measure_stage, Stage, StockNames};
+    use lutmatrix_core::film::{dedupe, detect_feed, measure_stage, Feed, FeedKind, Stage, StockNames};
     use std::sync::atomic::AtomicBool;
 
     let names_path = a.names.clone().or_else(StockNames::default_path);
@@ -595,6 +604,8 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         None => StockNames::default(),
     };
     let spaces = SpaceOpts { input: a.input.clone(), ei: a.ei, gamut: a.gamut.clone(), transfer: a.transfer.clone(), peak: None, cineon_gamut: None };
+    let feed = a.print_input.as_deref().map(|s| parse_id::<FeedKind>(s, "print input")).transpose()?;
+    let cineon_gamut = a.cineon_gamut.as_deref().map(|s| parse_id::<CineonGamut>(s, "Cineon gamut")).transpose()?.unwrap_or_default();
     let file = |p: &PathBuf| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     // Every LUT is measured; given lists keep the stage they were given as.
     let mut loaded: Vec<(PathBuf, Stage, Lut)> = Vec::new();
@@ -632,16 +643,17 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         let (input, output, _) = spaces.resolve(&lut)?;
         match stage {
             Stage::Negative => negatives.push(Negative { name, file: file(&p), lut, input }),
-            Stage::Print => prints.push(Print { name, file: file(&p), lut, output }),
+            Stage::Print => {
+                let kind = feed.or_else(|| detect_feed(&lut, &p.to_string_lossy())).unwrap_or_default();
+                prints.push(Print { name, file: file(&p), lut, output, feed: Feed { kind, cineon_gamut } });
+            }
             Stage::Full => fulls.push(Full { name, file: file(&p), lut, input, output }),
         }
     }
-    if negatives.len() * prints.len() == 0 && fulls.is_empty() {
+    if prints.is_empty() && fulls.is_empty() {
         return Err(format!(
-            "nothing to run: {} negative(s), {} print(s), {} full LUT(s); a pair needs at least one negative and one print",
-            negatives.len(),
-            prints.len(),
-            fulls.len()
+            "nothing to run: {} negative(s), no prints and no full LUTs; add at least one print or full LUT",
+            negatives.len()
         ));
     }
     let (iterations, starts) = match a.effort.as_str() {
@@ -672,14 +684,15 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
     };
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
     let opts = BatchOptions { settings, fit_mismatched: a.fit_mismatched, check_only: a.check_only };
-    println!(
-        "{} negative(s) × {} print(s) = {} pairs, + {} full LUT(s){}",
-        negatives.len(),
-        prints.len(),
-        negatives.len() * prints.len(),
-        fulls.len(),
-        if a.check_only { " (check only)" } else { "" }
-    );
+    let what = if negatives.is_empty() {
+        for p in &prints {
+            println!("{:<44} fed {}", p.name, p.feed.label());
+        }
+        format!("{} print(s) on their own", prints.len())
+    } else {
+        format!("{} negative(s) × {} print(s) = {} pairs", negatives.len(), prints.len(), negatives.len() * prints.len())
+    };
+    println!("{what}, + {} full LUT(s){}", fulls.len(), if a.check_only { " (check only)" } else { "" });
     let cancel = AtomicBool::new(false);
     let out = a.out.clone();
     let mut write_err = None;

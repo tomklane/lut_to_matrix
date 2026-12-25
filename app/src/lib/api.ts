@@ -347,6 +347,8 @@ export interface PresetList {
 /* ---------- batch: every negative × every print, plus full LUTs ---------- */
 
 export type Stage = "negative" | "print" | "full";
+/** The film log a print takes (DECISIONS D63). */
+export type FeedKind = "cineon" | "adx10" | "film_log";
 /** What a LUT measured as (DECISIONS D37). */
 export interface StageMeasure {
   stage: Stage;
@@ -371,6 +373,8 @@ export interface BatchItem {
   output: OutputSpace;
   include: boolean;
   measured: StageMeasure;
+  /** The film log a print says it takes; null: nothing says. */
+  feed: FeedKind | null;
   auto_name: string;
   variant: string | null;
   variant_word: string | null;
@@ -390,6 +394,8 @@ export interface PairSummary {
   print: string;
   /** A full LUT matched on its own (`print` is its name, `negative` is empty). */
   full: boolean;
+  /** A print matched on its own: what it was fed. */
+  print_input: string | null;
   check: PairCheck;
   error: string | null;
   metric: string | null;
@@ -756,7 +762,7 @@ export const api = {
   stockNamesGet: () => invoke<StockNames>("stock_names_get"),
   stockNamesSet: (names: StockNames) => invoke<BatchView>("stock_names_set", { names }),
   stockNamesImport: (path: string) => invoke<StockNames>("stock_names_import", { path }),
-  batchRun: (req: { settings: MatchSettings; check_only: boolean; fit_mismatched: boolean }) =>
+  batchRun: (req: { settings: MatchSettings; check_only: boolean; fit_mismatched: boolean; print_feed: FeedKind | null; cineon_gamut: CineonGamut }) =>
     invoke<BatchView>("batch_run", { req }),
   batchCancel: () => invoke<void>("batch_cancel"),
   batchResult: (name: string) => invoke<OpenDrtMatch>("batch_result", { name }),

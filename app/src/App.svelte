@@ -32,7 +32,7 @@
     matrix: "Matrix",
     opendrt: "OpenDRT Match",
     chart: "Chart Match",
-    batch: "Batch — Negatives × Prints",
+    batch: "Batch",
     presets: "Preset Library",
   };
 
@@ -135,8 +135,8 @@
     <header class="toolbar" data-tauri-drag-region>
       <div class="titles" data-tauri-drag-region>
         <h1 data-tauri-drag-region>{titles[app.view]}</h1>
-        {#if chartView && app.still}<div class="subtitle" data-tauri-drag-region>{app.still.file_name}</div>
-        {:else if !chartView && app.lut}<div class="subtitle" data-tauri-drag-region>{app.lut.file_name}</div>{/if}
+        {#if chartView && app.still}<div class="subtitle" data-tauri-drag-region title={app.still.file_name}>{app.still.file_name}</div>
+        {:else if !chartView && app.lut}<div class="subtitle" data-tauri-drag-region title={app.lut.file_name}>{app.lut.file_name}</div>{/if}
       </div>
       <div class="tools">
         {#if app.loadingLut || app.loadingStill || (chartView && app.chartAnalyzing)}<div class="spinner"></div>{/if}
@@ -252,16 +252,12 @@
   .lutname {
     font-weight: 600;
     font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .lutspaces {
     font-size: 11px;
     color: var(--label-2);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .about {
     appearance: none;

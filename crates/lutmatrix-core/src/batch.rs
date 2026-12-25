@@ -3,14 +3,15 @@
 //! Each pair is stacked ([`Stack`]: negative, then print, as two LUT nodes), checked for a
 //! plausible pairing, and matched with [`match_opendrt`] using the shared settings. The
 //! pair is named `negative_print` from film stocks only ([`crate::film`]). Full LUTs
-//! (camera log → display) are matched on their own, not stacked (D37). Result names
+//! (camera log → display) are matched on their own, not stacked (D37), and so are prints when
+//! there are no negatives (D63). Result names
 //! that would repeat get a, b, c….
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::film::{dedupe, pair_name, Stack};
+use crate::film::{dedupe, pair_name, Feed, FeedPrint, Stack};
 use crate::lut::{Interpolation, Lut, Transform};
 use crate::math::whites;
 use crate::opendrt_match::{match_opendrt, MatchSettings, OpenDrtMatch};
@@ -34,6 +35,8 @@ pub struct Print {
     pub lut: Lut,
     /// The display the print LUT renders to (the stack's output).
     pub output: OutputSpace,
+    /// The film log it takes, used when it is matched on its own.
+    pub feed: Feed,
 }
 
 /// A full LUT: camera log in, display out; matched on its own.
@@ -84,6 +87,9 @@ pub struct PairResult {
     /// A full LUT matched on its own (`negative` is empty, `print` is its name).
     #[serde(default)]
     pub full: bool,
+    /// A print matched on its own: what it was fed.
+    #[serde(default)]
+    pub print_input: Option<String>,
 }
 
 /// Run each LUT of a pair in order.
@@ -157,11 +163,20 @@ fn gray_problem(gray_nits: f64, output: &OutputSpace) -> Option<String> {
 
 /// The same check for a full LUT on its own (where its 18% gray lands).
 pub fn check_full(full: &Full, interp: Interpolation) -> PairCheck {
+    check_alone(&full.lut, &full.input, &full.output, interp)
+}
+
+fn check_alone(t: &dyn Transform, input: &InputSpace, output: &OutputSpace, interp: Interpolation) -> PairCheck {
     let gray = whites::D65.to_xyz() * 0.18;
-    let code = full.input.encode(&(full.input.xyz_d65_to_rgb() * gray));
-    let gray_nits = (full.output.rgb_to_xyz() * full.output.decode(&full.lut.apply(&code, interp))).y;
-    let problems: Vec<String> = gray_problem(gray_nits, &full.output).into_iter().collect();
+    let code = input.encode(&(input.xyz_d65_to_rgb() * gray));
+    let gray_nits = (output.rgb_to_xyz() * output.decode(&t.apply_rgb(&code, interp))).y;
+    let problems: Vec<String> = gray_problem(gray_nits, output).into_iter().collect();
     PairCheck { gray_nits, negative_out: (0.0, 0.0), print_in: (0.0, 0.0), outside_percent: 0.0, ok: problems.is_empty(), problems }
+}
+
+/// The same check for a print on its own.
+pub fn check_print(print: &Print, interp: Interpolation) -> PairCheck {
+    check_alone(&FeedPrint { print: &print.lut, kind: print.feed.kind }, &print.feed.input(), &print.output, interp)
 }
 
 /// Options for [`run`].
@@ -174,18 +189,41 @@ pub struct BatchOptions {
     pub check_only: bool,
 }
 
-/// The result names of a batch, in run order: every negative × every print, then the
-/// full LUTs; names that would repeat get a, b, c….
+/// The result names of a batch, in run order: every negative × every print (or the prints on
+/// their own if there are no negatives), then the full LUTs; repeats get a, b, c….
 pub fn job_names(negatives: &[Negative], prints: &[Print], fulls: &[Full]) -> Vec<String> {
-    let mut names: Vec<String> = negatives.iter().flat_map(|n| prints.iter().map(move |p| pair_name(&n.name, &p.name))).collect();
-    names.extend(fulls.iter().map(|f| f.name.clone()));
+    let mut names: Vec<String> = jobs(negatives, prints, fulls)
+        .iter()
+        .map(|j| match j {
+            Job::Pair(n, p) => pair_name(&n.name, &p.name),
+            Job::PrintAlone(p) => p.name.clone(),
+            Job::Full(f) => f.name.clone(),
+        })
+        .collect();
     dedupe(&mut names);
     names
 }
 
+/// One thing to match: a pair, a print on its own, or a full LUT.
+enum Job<'a> {
+    Pair(&'a Negative, &'a Print),
+    PrintAlone(&'a Print),
+    Full(&'a Full),
+}
+
+fn jobs<'a>(negatives: &'a [Negative], prints: &'a [Print], fulls: &'a [Full]) -> Vec<Job<'a>> {
+    let mut jobs: Vec<Job> = negatives.iter().flat_map(|n| prints.iter().map(move |p| Job::Pair(n, p))).collect();
+    if negatives.is_empty() {
+        jobs.extend(prints.iter().map(Job::PrintAlone));
+    }
+    jobs.extend(fulls.iter().map(Job::Full));
+    jobs
+}
+
 /// Every negative × every print, in that order (all prints for the first negative,
-/// then the next), then every full LUT on its own. `on_pair(done, total, result)` is
-/// called as each finishes; setting `cancel` stops before the next.
+/// then the next), then every full LUT on its own. Without negatives each print is matched
+/// on its own, fed its [`Feed`]. `on_pair(done, total, result)` is called as each finishes;
+/// setting `cancel` stops before the next.
 pub fn run(
     negatives: &[Negative],
     prints: &[Print],
@@ -195,68 +233,50 @@ pub fn run(
     mut on_pair: impl FnMut(usize, usize, &PairResult),
 ) -> Vec<PairResult> {
     let names = job_names(negatives, prints, fulls);
-    let total = names.len();
+    let jobs = jobs(negatives, prints, fulls);
+    let total = jobs.len();
+    let interp = options.settings.interpolation;
     let mut out = Vec::with_capacity(total);
-    let mut names = names.into_iter();
-    for n in negatives {
-        for p in prints {
-            if cancel.load(Ordering::Relaxed) {
-                return out;
-            }
-            let name = names.next().expect("one name per job");
-            let check = check_pair(n, p, options.settings.interpolation);
-            let (result, error) = if options.check_only {
+    for (job, name) in jobs.into_iter().zip(names) {
+        if cancel.load(Ordering::Relaxed) {
+            return out;
+        }
+        let check = match job {
+            Job::Pair(n, p) => check_pair(n, p, interp),
+            Job::PrintAlone(p) => check_print(p, interp),
+            Job::Full(f) => check_full(f, interp),
+        };
+        let fit = |t: &dyn Transform, input, output| {
+            if options.check_only {
                 (None, None)
             } else if !check.ok && !options.fit_mismatched {
                 (None, Some(format!("skipped: {}", check.problems.join("; "))))
             } else {
-                match match_opendrt(&stack(n, p), Some(name.clone()), n.input, p.output, &options.settings) {
+                match match_opendrt(t, Some(name.clone()), input, output, &options.settings) {
                     Ok(m) => (Some(m), None),
                     Err(e) => (None, Some(e.to_string())),
                 }
-            };
-            let r = PairResult {
-                name,
-                negative: n.name.clone(),
-                print: p.name.clone(),
-                negative_file: n.file.clone(),
-                print_file: p.file.clone(),
-                check,
-                result,
-                error,
-                full: false,
-            };
-            on_pair(out.len() + 1, total, &r);
-            out.push(r);
-        }
-    }
-    for f in fulls {
-        if cancel.load(Ordering::Relaxed) {
-            return out;
-        }
-        let name = names.next().expect("one name per job");
-        let check = check_full(f, options.settings.interpolation);
-        let (result, error) = if options.check_only {
-            (None, None)
-        } else if !check.ok && !options.fit_mismatched {
-            (None, Some(format!("skipped: {}", check.problems.join("; "))))
-        } else {
-            match match_opendrt(&f.lut, Some(name.clone()), f.input, f.output, &options.settings) {
-                Ok(m) => (Some(m), None),
-                Err(e) => (None, Some(e.to_string())),
             }
         };
-        let r = PairResult {
-            name,
-            negative: String::new(),
-            print: f.name.clone(),
-            negative_file: String::new(),
-            print_file: f.file.clone(),
-            check,
-            result,
-            error,
-            full: true,
+        let (mut result, error) = match job {
+            Job::Pair(n, p) => fit(&stack(n, p), n.input, p.output),
+            Job::PrintAlone(p) => fit(&FeedPrint { print: &p.lut, kind: p.feed.kind }, p.feed.input(), p.output),
+            Job::Full(f) => fit(&f.lut, f.input, f.output),
         };
+        let print_input = match job {
+            Job::PrintAlone(p) => Some(p.feed.label()),
+            _ => None,
+        };
+        if let (Some(m), Some(l)) = (&mut result, &print_input) {
+            m.notes.push(format!("print matched on its own, fed {l}"));
+        }
+        let (negative, print, negative_file, print_file) = match job {
+            Job::Pair(n, p) => (n.name.clone(), p.name.clone(), n.file.clone(), p.file.clone()),
+            Job::PrintAlone(p) => (String::new(), p.name.clone(), String::new(), p.file.clone()),
+            Job::Full(f) => (String::new(), f.name.clone(), String::new(), f.file.clone()),
+        };
+        let full = matches!(job, Job::Full(_));
+        let r = PairResult { name, negative, print, negative_file, print_file, check, result, error, full, print_input };
         on_pair(out.len() + 1, total, &r);
         out.push(r);
     }
@@ -267,7 +287,7 @@ pub fn run(
 pub fn csv(results: &[PairResult]) -> String {
     let mut s = String::from(
         "name,negative,print,gray_nits,check,stock_mean,best_preset_mean,fitted_mean,fitted_p95,fitted_gray,\
-         grey_nits,start,safety_ok,tone_tint,hue_shape,noise_typical,noise_p95,noise_worst,error\n",
+         grey_nits,start,safety_ok,tone_tint,hue_shape,noise_typical,noise_p95,noise_worst,error,print_input\n",
     );
     let q = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
     for r in results {
@@ -275,7 +295,7 @@ pub fn csv(results: &[PairResult]) -> String {
         let noise = m.and_then(|m| m.noise.as_ref());
         let f = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.3}"));
         s.push_str(&format!(
-            "{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{:.2},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             q(&r.name),
             q(&r.negative),
             q(&r.print),
@@ -295,6 +315,7 @@ pub fn csv(results: &[PairResult]) -> String {
             f(noise.map(|n| n.brightness_p95)),
             f(noise.map(|n| n.brightness_max)),
             q(r.error.as_deref().unwrap_or("")),
+            q(r.print_input.as_deref().unwrap_or("")),
         ));
     }
     s
@@ -323,7 +344,7 @@ mod tests {
         }));
         (
             Negative { name: "5219".into(), file: "neg.cube".into(), lut: neg, input },
-            Print { name: "2383v1_Native".into(), file: "print.dat".into(), lut: print, output: out },
+            Print { name: "2383v1_Native".into(), file: "print.dat".into(), lut: print, output: out, feed: Feed::default() },
         )
     }
 
@@ -348,7 +369,8 @@ mod tests {
         assert!(r.iter().all(|r| r.result.is_none() && r.error.is_none()));
         assert!(csv(&r).lines().count() == 3);
         let head = csv(&r).lines().next().unwrap().split(',').count();
-        assert_eq!(head, 19);
+        assert_eq!(head, 20);
+        assert_eq!(csv(&r).lines().nth(1).unwrap().split(',').count(), 20);
 
         // Mismatched pairs are skipped (not fitted) unless asked.
         let opts = BatchOptions::default();
@@ -372,5 +394,31 @@ mod tests {
         assert!(r[1].full && r[1].name == "FilmLog_2383v1_Native" && r[1].negative.is_empty());
         cancel.store(true, Ordering::Relaxed);
         assert!(run(&[n], &[p2], &[], &opts, &cancel, |_, _, _| {}).is_empty(), "cancelled before the first pair");
+    }
+
+    #[test]
+    fn prints_run_alone_without_negatives() {
+        // A film-like print on Cineon codes.
+        let mut p = pair(1.0).1;
+        p.lut = Lut::from_3d(Lut3D::from_fn(33, |c| {
+            c.map(|v| {
+                let lin = crate::spaces::curves::LogCurve::Cineon.decode(v).max(0.0);
+                (lin / (lin + 0.9)).min(1.0).powf(1.0 / 2.4)
+            })
+        }));
+        let cancel = AtomicBool::new(false);
+        let co = BatchOptions { check_only: true, ..BatchOptions::default() };
+        let r = run(&[], &[p.clone(), p.clone()], &[], &co, &cancel, |_, _, _| {});
+        assert_eq!(r.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["2383v1_Nativea", "2383v1_Nativeb"]);
+        assert!(!r[0].full && r[0].negative.is_empty());
+        assert_eq!(r[0].print_input.as_deref(), Some("Cineon Film Log / Rec.709"));
+        // 0.18 / 1.08 of 100 nits.
+        assert!((r[0].check.gray_nits - 16.7).abs() < 0.2, "{:?}", r[0].check);
+
+        // With a negative, only the pairs run.
+        let (n, _) = pair(1.0);
+        let r = run(&[n], &[p], &[], &co, &cancel, |_, _, _| {});
+        assert_eq!(r.len(), 1);
+        assert!(r[0].print_input.is_none() && !r[0].negative.is_empty());
     }
 }

@@ -6,6 +6,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-25
+
+### Added
+- **Batch: prints can run without negatives** (DECISIONS D63). With no negative ticked, each
+  ticked print is matched on its own. *Prints expect* sets the film log they are fed: Automatic
+  (from the LUT's text, its name or its folder's name, else Cineon), FilmLog (Deluxe), Cineon or
+  ADX10. In the command line: `lutmatrix batch --print …`, `--print-input`, `--cineon-gamut`.
+- Batch results, reports and `batch.csv` (new last column) say what a print was fed.
+
+### Fixed
+- Text cut off in the app: long descriptions now wrap instead of running out of their box and
+  pushing the switch next to them out of view (Hue Shaping, Film Layers and TPS3D in OpenDRT
+  Match). LUT and preset names wrap instead of ending in "…", and menus are as wide as their text.
+- Batch in a narrow window: fewer list columns, and results put the name on its own line.
+
 ## [0.21.0] - 2026-12-24
 
 ### Added
