@@ -143,6 +143,12 @@
     ...(m?.config.hue_shape?.spline ? ["TPS3D"] : []),
   ]);
 
+  // The look under the stock tonescales (D69).
+  const tones = $derived.by(() => {
+    const t = m?.tonescales ?? [];
+    return t.length ? { n: t.length, mean: t.reduce((a, x) => a + x[1], 0) / t.length, worst: t.reduce((a, x) => (x[1] > a[1] ? x : a)) } : null;
+  });
+
   const whiteXy = (w: WhiteReading) => `x ${fmt(w.x, 4)}, y ${fmt(w.y, 4)}`;
 
   // Noise result: the fit's noise against the LUT's.
@@ -244,6 +250,12 @@
       </div>
       <div class="row">
         <div class="label">
+          Hold with any tonescale<div class="sub">Keeps the look's saturation and hue when you pick another Tonescale Preset in Resolve, and similar LUTs similar. Off can get a little closer with the LUT's own tonescale</div>
+        </div>
+        <div class="value"><Toggle bind:checked={app.match.any_tonescale} label="Hold with any tonescale" /></div>
+      </div>
+      <div class="row">
+        <div class="label">
           Hue Shaping<div class="sub">Follow the LUT's saturation and hue per hue, beyond OpenDRT's own controls; its own menu in the DCTL. Built so it can't fold or band colours</div>
         </div>
         <div class="value"><Toggle bind:checked={app.match.hue_shape} label="Hue Shaping" /></div>
@@ -323,6 +335,9 @@
               </div>
             </div>
           {/each}
+          {#if tones}
+            <div class="sub muted">With OpenDRT's {tones.n} tonescales instead: mean {fmt(tones.mean)}, most {fmt(tones.worst[1])} ({tones.worst[0]}), against the LUT's colour at the same brightness.</div>
+          {/if}
         </div>
 
         {#if gray.length}
