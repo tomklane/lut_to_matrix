@@ -23,9 +23,10 @@ use nalgebra::{DMatrix, DVector};
 
 use crate::difference::{xyz_nits_to_ictcp, Metric, Scorer};
 use crate::math::Vec3;
-use crate::opendrt_match::{camera_noise, code_nits, exposure_reversals, exposure_sweeps, fold_scan, parallel_map, roughness, roughness_lines, to_di, FOLD_MARGIN};
+use crate::opendrt_match::{code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, open_ended, roughness, roughness_lines, to_di, FOLD_MARGIN};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::{InputSpace, OutputSpace};
+use crate::work::{parallel_map, render};
 
 /// Bending energy weight, per training colour.
 const BENDING: f64 = 0.03;
@@ -65,7 +66,6 @@ pub(crate) struct SplineFit<'a> {
     pub noise_cap: Option<f64>,
     pub fold_grid: &'a [[f32; 3]],
     pub stock_roughness: f64,
-    pub threads: usize,
 }
 
 /// Training colours, camera-linear: 36 hues × 10–95 % of the camera limit × −6…+7 stops.
@@ -258,6 +258,8 @@ impl SplineFit<'_> {
     /// The spline, or why there is none.
     pub fn fit(&self) -> Result<HueSpline, String> {
         let drt = OpenDrt::new(&self.cfg);
+        // Without the final clamp, for folds.
+        let open_drt = OpenDrt::new(&open_ended(&self.cfg));
         let half_drt = OpenDrt::new(&half(&self.cfg));
         let (cams, targets) = (self.cams, self.targets);
         if cams.len() < 400 {
@@ -271,7 +273,7 @@ impl SplineFit<'_> {
             let (r, tsn) = drt.ratios(di);
             Pt { r, tsn, b: basis.at(r, tsn) }
         };
-        let pts = |v: &[[f32; 3]]| -> Vec<Pt> { parallel_map(v, self.threads, |p| pt(*p)) };
+        let pts = |v: &[[f32; 3]]| -> Vec<Pt> { parallel_map(v, |p| pt(*p)) };
         let train = pts(&cams.iter().map(|c| self.di(c)).collect::<Vec<_>>());
         // Noise points: six neighbours each (± one sigma of camera noise per channel).
         let noise_w = 20.0 * self.noise_limit;
@@ -285,37 +287,34 @@ impl SplineFit<'_> {
             .iter()
             .flat_map(|&i| {
                 let c = self.noise_pts[i];
-                (0..6).map(move |k| {
-                    let mut p = c;
-                    p[k / 2] += camera_noise(c[k / 2]) * if k % 2 == 0 { 1.0 } else { -1.0 };
-                    p
-                })
+                noise_six(&c)
             })
             .map(|c| self.di(&c))
             .collect();
-        let noise_six = pts(&six);
+        let noise_pts = pts(&six);
 
-        let code = |p: &Pt, d: V3| -> [f32; 3] { drt.from_ratios(move_ratios(p.r, d[0] as f32, d[1] as f32), p.tsn * (d[2] as f32).exp2()) };
+        let moved = |p: &Pt, d: V3| -> ([f32; 3], f32) { (move_ratios(p.r, d[0] as f32, d[1] as f32), p.tsn * (d[2] as f32).exp2()) };
+        // The codes of neighbouring points, each with the spline's shift there.
+        let codes_of = |d: &OpenDrt, p: &[Pt], th: &[V3]| -> Vec<[f32; 3]> { d.from_ratios_all(&p.iter().map(|p| moved(p, dot(&p.b, th))).collect::<Vec<_>>()) };
+        let codes = |p: &[Pt], th: &[V3]| codes_of(&drt, p, th);
         // A function of the code at a point, with its derivative by the shift: [by output][by shift].
-        let slopes = |p: &Pt, d: V3, f: &dyn Fn([f32; 3]) -> V3| -> (V3, [V3; 3]) {
-            let mut j = [[0.0; 3]; 3];
-            for k in 0..3 {
-                let (mut a, mut b) = (d, d);
-                a[k] += H;
-                b[k] -= H;
-                let (a, b) = (f(code(p, a)), f(code(p, b)));
-                for c in 0..3 {
-                    j[c][k] = (a[c] - b[c]) / (2.0 * H);
+        let slopes = |drt: &OpenDrt, p: &Pt, d: V3, f: &dyn Fn([f32; 3]) -> V3| -> (V3, [V3; 3]) {
+            let at: [([f32; 3], f32); 7] = std::array::from_fn(|i| {
+                let mut e = d;
+                if i < 6 {
+                    e[i / 2] += if i % 2 == 0 { H } else { -H };
                 }
-            }
-            (f(code(p, d)), j)
+                moved(p, e)
+            });
+            let o: Vec<V3> = drt.from_ratios_all(&at).into_iter().map(f).collect();
+            (o[6], std::array::from_fn(|c| std::array::from_fn(|k| (o[2 * k][c] - o[2 * k + 1][c]) / (2.0 * H))))
         };
         let as_f64 = |c: [f32; 3]| c.map(|v| v as f64);
         let lab_of = |c: [f32; 3]| -> V3 { self.lab(&self.xyz(c)).into() };
         let uni_of = |c: [f32; 3]| -> V3 { uniform(&self.scorer, &self.xyz(c)).into() };
 
         // The spline's own fold check: every state on the fold grid, and 15 % beyond it.
-        let grid_states: Vec<([f32; 3], f32)> = parallel_map(self.fold_grid, self.threads, |p| drt.ratios(*p));
+        let grid_states: Vec<([f32; 3], f32)> = parallel_map(self.fold_grid, |p| drt.ratios(*p));
         let own_states: Vec<([f32; 3], f32)> = grid_states
             .iter()
             .step_by(3)
@@ -360,7 +359,7 @@ impl SplineFit<'_> {
             };
             let mut fold_six: Vec<Pt> = pts(&around(&sets.folds));
             // At half amount: the state with half the curves, and half the shift.
-            fold_six.extend(parallel_map(&around(&sets.half_folds), self.threads, |p| {
+            fold_six.extend(parallel_map(&around(&sets.half_folds), |p| {
                 let (r, tsn) = half_drt.ratios(*p);
                 Pt { r, tsn, b: basis.at(r, tsn).into_iter().map(|v| 0.5 * v).collect() }
             }));
@@ -368,7 +367,7 @@ impl SplineFit<'_> {
             let step_pts: Vec<Pt> = pts(&sets.drops.iter().flat_map(|&i| steps[i]).collect::<Vec<_>>());
             // Own-map points: the basis and its three slopes.
             let own_idx: Vec<usize> = sets.own.iter().copied().collect();
-            let own: Vec<(f64, f64, [Vec<f64>; 4])> = parallel_map(&own_idx, self.threads, |&i| {
+            let own: Vec<(f64, f64, [Vec<f64>; 4])> = parallel_map(&own_idx, |&i| {
                 let (r, t) = own_states[i];
                 let x = coords(r, t, radius);
                 let [k0, k1, k2, k3] = kernels(&x);
@@ -382,7 +381,7 @@ impl SplineFit<'_> {
                 (x[0] * radius, x[1] * radius, b)
             });
 
-            let noise_of = |six: &[V3]| -> ([V3; 3], f64, f64) {
+            let spread_of = |six: &[V3]| -> ([V3; 3], f64, f64) {
                 let d: [V3; 3] = std::array::from_fn(|k| std::array::from_fn(|c| 0.5 * (six[2 * k][c] - six[2 * k + 1][c])));
                 let l = d.iter().map(|d| d[0] * d[0]).sum::<f64>().sqrt();
                 let c = d.iter().map(|d| d[1] * d[1] + d[2] * d[2]).sum::<f64>().sqrt();
@@ -397,26 +396,31 @@ impl SplineFit<'_> {
                     .sum()
             };
             let sum = |n: usize, f: &(dyn Fn(usize) -> f64 + Sync)| -> f64 {
-                parallel_map(&(0..n).collect::<Vec<_>>(), self.threads, |&i| f(i)).iter().sum()
+                parallel_map(&(0..n).collect::<Vec<_>>(), |&i| f(i)).iter().sum()
             };
             let cost = |th: &[V3]| -> f64 {
-                let fit = sum(train.len(), &|i| self.scorer.delta(&self.xyz(code(&train[i], dot(&train[i].b, th))), &targets[i]).min(1e3).powi(2));
+                let fit = sum(train.len().div_ceil(64), &|b| {
+                    let at = 64 * b..(64 * b + 64).min(train.len());
+                    codes(&train[at.clone()], th).into_iter().zip(&targets[at]).map(|(o, t)| self.scorer.delta(&self.xyz(o), t).min(1e3).powi(2)).sum()
+                });
                 let noise = sum(keep.len(), &|i| {
-                    let l: Vec<V3> = noise_six[6 * i..6 * i + 6].iter().map(|p| lab_of(code(p, dot(&p.b, th)))).collect();
-                    let (_, l, c) = noise_of(&l);
+                    let l: Vec<V3> = codes(&noise_pts[6 * i..6 * i + 6], th).into_iter().map(lab_of).collect();
+                    let (_, l, c) = spread_of(&l);
                     let r = self.noise_ref[keep[i]];
                     (nb.1 * (l / r.0 - nb.0).max(0.0)).powi(2) + (nc.1 * (c / r.1 - nc.0).max(0.0)).powi(2)
                 });
                 let folds = sum(fold_six.len() / 6, &|i| {
-                    let o: [V3; 6] = std::array::from_fn(|k| as_f64(code(&fold_six[6 * i + k], dot(&fold_six[6 * i + k].b, th))));
+                    let o = codes_of(&open_drt, &fold_six[6 * i..6 * i + 6], th);
+                    let o: [V3; 6] = std::array::from_fn(|k| as_f64(o[k]));
                     (w_fold * (2.0 * FOLD_MARGIN - six_det(&o)).max(0.0)).powi(2)
                 });
                 let sharp = sum(line_pts.len() / 3, &|i| {
-                    let o: [V3; 3] = std::array::from_fn(|k| as_f64(code(&line_pts[3 * i + k], dot(&line_pts[3 * i + k].b, th))));
+                    let o = codes(&line_pts[3 * i..3 * i + 3], th);
+                    let o: [V3; 3] = std::array::from_fn(|k| as_f64(o[k]));
                     (0..3).map(|c| second_difference(&o, c).map_or(0.0, |d| (w_sharp * (d.abs() - sharp_cap).max(0.0)).powi(2))).sum()
                 });
                 let drops = sum(step_pts.len() / 2, &|i| {
-                    let o: [[f32; 3]; 2] = std::array::from_fn(|k| code(&step_pts[2 * i + k], dot(&step_pts[2 * i + k].b, th)));
+                    let o = codes(&step_pts[2 * i..2 * i + 2], th);
                     (w_drop * drop(o[0], o[1]).max(0.0)).powi(2)
                 });
                 let own = sum(own.len(), &|i| {
@@ -444,7 +448,7 @@ impl SplineFit<'_> {
                     // Normal equations by blocks, one per thread.
                     let block = 400;
                     let starts: Vec<usize> = (0..count).step_by(block).collect();
-                    let parts: Vec<Option<(DMatrix<f64>, DVector<f64>)>> = parallel_map(&starts, self.threads, |&s| {
+                    let parts: Vec<Option<(DMatrix<f64>, DVector<f64>)>> = parallel_map(&starts, |&s| {
                         let rows: Vec<Row> = (s..(s + block).min(count)).flat_map(f).collect();
                         if rows.is_empty() {
                             return None;
@@ -463,14 +467,14 @@ impl SplineFit<'_> {
                 };
                 let (mut h, mut g) = rows_of(train.len(), &|i| {
                     let p = &train[i];
-                    let (o, j) = slopes(p, dot(&p.b, &th), &uni_of);
+                    let (o, j) = slopes(&drt, p, dot(&p.b, &th), &uni_of);
                     let t = uniform(&self.scorer, &targets[i]);
                     let m = weights(&self.scorer, &t);
                     let d = [o[0] - t.x, o[1] - t.y, o[2] - t.z];
                     let r: V3 = std::array::from_fn(|a| (0..3).map(|b| m[a][b] * d[b]).sum());
                     // Scaled so the residual's length is the exact ΔE.
                     let len = r.iter().map(|v| v * v).sum::<f64>().sqrt();
-                    let de = self.scorer.delta(&self.xyz(code(p, dot(&p.b, &th))), &targets[i]);
+                    let de = self.scorer.delta(&self.xyz(codes(std::slice::from_ref(p), &th)[0]), &targets[i]);
                     let s = if len > 1e-6 && de.is_finite() { (de / len).clamp(0.3, 2.0) } else { 1.0 };
                     (0..3)
                         .map(|a| {
@@ -485,15 +489,15 @@ impl SplineFit<'_> {
                     g += b;
                 };
                 join(rows_of(keep.len(), &|i| {
-                    let ps = &noise_six[6 * i..6 * i + 6];
-                    let v: Vec<V3> = ps.iter().map(|p| lab_of(code(p, dot(&p.b, &th)))).collect();
-                    let (d, l, c) = noise_of(&v);
+                    let ps = &noise_pts[6 * i..6 * i + 6];
+                    let v: Vec<V3> = codes(ps, &th).into_iter().map(lab_of).collect();
+                    let (d, l, c) = spread_of(&v);
                     let r = self.noise_ref[keep[i]];
                     let active: Vec<_> = [(l, r.0, nb, 0..1), (c, r.1, nc, 1..3)].into_iter().filter(|(v, r, (t, w), _)| *w > 0.0 && v / r > *t).collect();
                     if active.is_empty() {
                         return Vec::new();
                     }
-                    let j: Vec<[V3; 3]> = ps.iter().map(|p| slopes(p, dot(&p.b, &th), &lab_of).1).collect();
+                    let j: Vec<[V3; 3]> = ps.iter().map(|p| slopes(&drt, p, dot(&p.b, &th), &lab_of).1).collect();
                     active
                         .into_iter()
                         .map(|(v, r, (t, w), chans)| {
@@ -511,14 +515,15 @@ impl SplineFit<'_> {
                 }));
                 join(rows_of(fold_six.len() / 6, &|i| {
                     let ps = &fold_six[6 * i..6 * i + 6];
-                    let o: [V3; 6] = std::array::from_fn(|k| as_f64(code(&ps[k], dot(&ps[k].b, &th))));
+                    let o = codes_of(&open_drt, ps, &th);
+                    let o: [V3; 6] = std::array::from_fn(|k| as_f64(o[k]));
                     let q = six_det(&o);
                     if q >= 2.0 * FOLD_MARGIN {
                         return Vec::new();
                     }
                     let mut row = vec![0.0; n];
                     for k in 0..6 {
-                        let (_, j) = slopes(&ps[k], dot(&ps[k].b, &th), &as_f64);
+                        let (_, j) = slopes(&open_drt, &ps[k], dot(&ps[k].b, &th), &as_f64);
                         for c in 0..3 {
                             let mut o2 = o;
                             o2[k][c] += 1e-6;
@@ -530,12 +535,13 @@ impl SplineFit<'_> {
                 }));
                 join(rows_of(line_pts.len() / 3, &|i| {
                     let ps = &line_pts[3 * i..3 * i + 3];
-                    let o: [V3; 3] = std::array::from_fn(|k| as_f64(code(&ps[k], dot(&ps[k].b, &th))));
+                    let o = codes(ps, &th);
+                    let o: [V3; 3] = std::array::from_fn(|k| as_f64(o[k]));
                     let over: Vec<(usize, f64)> = (0..3).filter_map(|c| second_difference(&o, c).map(|d| (c, d))).filter(|(_, d)| d.abs() > sharp_cap).collect();
                     if over.is_empty() {
                         return Vec::new();
                     }
-                    let j: Vec<[V3; 3]> = ps.iter().map(|p| slopes(p, dot(&p.b, &th), &as_f64).1).collect();
+                    let j: Vec<[V3; 3]> = ps.iter().map(|p| slopes(&drt, p, dot(&p.b, &th), &as_f64).1).collect();
                     over.into_iter()
                         .map(|(c, d)| {
                             let mut row = vec![0.0; n];
@@ -548,14 +554,14 @@ impl SplineFit<'_> {
                 }));
                 join(rows_of(step_pts.len() / 2, &|i| {
                     let ps = &step_pts[2 * i..2 * i + 2];
-                    let o: [[f32; 3]; 2] = std::array::from_fn(|k| code(&ps[k], dot(&ps[k].b, &th)));
+                    let o = codes(ps, &th);
                     let q = drop(o[0], o[1]);
                     if q <= 0.0 {
                         return Vec::new();
                     }
                     let mut row = vec![0.0; n];
-                    let first = slopes(&ps[0], dot(&ps[0].b, &th), &|c| [drop(c, o[1]), 0.0, 0.0]).1;
-                    let second = slopes(&ps[1], dot(&ps[1].b, &th), &|c| [drop(o[0], c), 0.0, 0.0]).1;
+                    let first = slopes(&drt, &ps[0], dot(&ps[0].b, &th), &|c| [drop(c, o[1]), 0.0, 0.0]).1;
+                    let second = slopes(&drt, &ps[1], dot(&ps[1].b, &th), &|c| [drop(o[0], c), 0.0, 0.0]).1;
                     add(&mut row, &ps[0].b, first[0].map(|x| w_drop * x));
                     add(&mut row, &ps[1].b, second[0].map(|x| w_drop * x));
                     vec![(row, w_drop * q)]
@@ -623,17 +629,14 @@ impl SplineFit<'_> {
                 set.extend(found);
                 set.extend(near);
             };
-            grow(&mut sets.folds, fold_scan(&cfg, self.fold_grid, 0.0, self.threads), fold_scan(&cfg, self.fold_grid, FOLD_MARGIN, self.threads));
+            grow(&mut sets.folds, fold_scan(&cfg, self.fold_grid, 0.0), fold_scan(&cfg, self.fold_grid, FOLD_MARGIN));
             let h = half(&cfg);
-            grow(&mut sets.half_folds, fold_scan(&h, self.fold_grid, 0.0, self.threads), fold_scan(&h, self.fold_grid, FOLD_MARGIN, self.threads));
-            grow(&mut sets.own, own_scan(&sp, &own_states, 0.02, self.threads), own_scan(&sp, &own_states, OWN_MARGIN, self.threads));
+            grow(&mut sets.half_folds, fold_scan(&h, self.fold_grid, 0.0), fold_scan(&h, self.fold_grid, FOLD_MARGIN));
+            grow(&mut sets.own, own_scan(&sp, &own_states, 0.02), own_scan(&sp, &own_states, OWN_MARGIN));
             let d = OpenDrt::new(&cfg);
-            let sharp = parallel_map(&lines, self.threads, |l| {
-                let o = l.map(|p| as_f64(d.apply(p)));
-                (0..3).filter_map(|c| second_difference(&o, c)).fold(0.0f64, |m, v| m.max(v.abs()))
-            });
+            let sharp = sharpness(&d, &lines);
             let above = |t: f64| sharp.iter().enumerate().filter(|(_, v)| **v > t).map(|(i, _)| i).collect::<Vec<_>>();
-            let falls = parallel_map(&steps, self.threads, |s| drop(d.apply(s[0]), d.apply(s[1])));
+            let falls: Vec<f64> = render(&d, steps.as_flattened()).chunks(2).map(|o| drop(o[0], o[1])).collect();
             let above_drop = |t: f64| falls.iter().enumerate().filter(|(_, v)| **v > t).map(|(i, _)| i).collect::<Vec<_>>();
             grow(&mut sets.drops, above_drop(1.5e-3), above_drop(-5e-4));
             grow(&mut sets.lines, above(1.1 * sharp_cap.max(self.stock_roughness)), above(sharp_cap));
@@ -653,23 +656,16 @@ impl SplineFit<'_> {
     /// Largest brightness noise ratio to the LUT's.
     fn worst_noise(&self, cfg: &Config) -> f64 {
         let d = OpenDrt::new(cfg);
-        let f = |c: &Vec3| self.lab(&self.xyz(d.apply(self.di(c))));
-        let r = parallel_map(&(0..self.noise_pts.len()).collect::<Vec<_>>(), self.threads, |&i| {
-            let l = self.noise_ref[i].0;
-            if l > 1e-6 {
-                crate::opendrt_match::noise_response(&f, &self.noise_pts[i]).0 / l
-            } else {
-                0.0
-            }
-        });
-        r.into_iter().fold(0.0, f64::max)
+        let six: Vec<[f32; 3]> = self.noise_pts.iter().flat_map(noise_six).map(|c| self.di(&c)).collect();
+        let lab: Vec<Vec3> = render(&d, &six).iter().map(|o| self.lab(&self.xyz(*o))).collect();
+        lab.chunks(6).zip(self.noise_ref).map(|(v, r)| if r.0 > 1e-6 { noise_of(v).0 / r.0 } else { 0.0 }).fold(0.0, f64::max)
     }
 
     /// The strongest of the spline at 100, 85, 70, 50 and 30 % that makes nothing worse
     /// than without it: folds (also at half amount), its own map (at every quarter of the
     /// amount slider), brightness reversals, sharpness (the stock looks' + 10 %), noise cap.
     fn accept(&self, s: &HueSpline, own_states: &[([f32; 3], f32)]) -> Result<HueSpline, String> {
-        let folds = |c: &Config| fold_scan(c, self.fold_grid, 0.0, self.threads).len();
+        let folds = |c: &Config| fold_scan(c, self.fold_grid, 0.0).len();
         let (f1, f5) = (folds(&self.cfg), folds(&half(&self.cfg)));
         let rev = exposure_reversals(&self.cfg, &self.ring_space, &self.output).len();
         let sharp = roughness(&self.cfg, &self.ring_space, 33).max(1.1 * self.stock_roughness);
@@ -678,7 +674,7 @@ impl SplineFit<'_> {
         for k in [1.0f32, 0.85, 0.7, 0.5, 0.3] {
             let s = s.scaled(k);
             let c = self.with(&s);
-            let own = [0.25f32, 0.5, 0.75, 1.0].iter().map(|a| own_scan(&s.scaled(*a), own_states, 0.0, self.threads).len()).sum::<usize>();
+            let own = [0.25f32, 0.5, 0.75, 1.0].iter().map(|a| own_scan(&s.scaled(*a), own_states, 0.0).len()).sum::<usize>();
             why = if own > 0 {
                 format!("{own} fold(s) in the spline")
             } else if folds(&c) > f1 || folds(&half(&c)) > f5 {
@@ -703,18 +699,19 @@ fn half(c: &Config) -> Config {
 }
 
 /// States where the spline's own map keeps less than `margin` of the identity's volume.
-fn own_scan(s: &HueSpline, states: &[([f32; 3], f32)], margin: f64, threads: usize) -> Vec<usize> {
-    let bad = parallel_map(states, threads, |&(r, t)| {
+fn own_scan(s: &HueSpline, states: &[([f32; 3], f32)], margin: f64) -> Vec<usize> {
+    let bad = parallel_map(states, |&(r, t)| {
         let (u, v, d, j) = shift_and_slopes(s, r, t, 1.0);
         own_volume(u, v, &d, &j) < margin
     });
     bad.iter().enumerate().filter(|(_, b)| **b).map(|(i, _)| i).collect()
 }
 
-/// `fold_measure`'s normalised determinant from the outputs at ± steps of each input
-/// channel (+r, −r, +g, −g, +b, −b); 1 where an output is at a clip limit.
+/// `fold_measure`'s normalised determinant from the outputs (without the final clamp) at ±
+/// steps of each input channel (+r, −r, +g, −g, +b, −b); 1 where the colour in their middle
+/// is at a clip limit.
 pub(crate) fn six_det(o: &[V3; 6]) -> f64 {
-    if o.iter().flatten().any(|v| *v <= 0.002 || *v >= 0.998) {
+    if (0..3).any(|c| !(0.002..=0.998).contains(&(o.iter().map(|o| o[c]).sum::<f64>() / 6.0))) {
         return 1.0;
     }
     let j: [V3; 3] = std::array::from_fn(|k| std::array::from_fn(|c| (o[2 * k][c] - o[2 * k + 1][c]) / 8e-3));
@@ -722,6 +719,17 @@ pub(crate) fn six_det(o: &[V3; 6]) -> f64 {
         + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
     let f2: f64 = j.iter().flatten().map(|v| v * v).sum();
     det / (f2 / 3.0).max(1e-9).powf(1.5)
+}
+
+/// Largest second difference of any channel along each line.
+pub(crate) fn sharpness(d: &OpenDrt, lines: &[[[f32; 3]; 3]]) -> Vec<f64> {
+    render(d, lines.as_flattened())
+        .chunks(3)
+        .map(|o| {
+            let o: [V3; 3] = std::array::from_fn(|k| o[k].map(|v| v as f64));
+            (0..3).filter_map(|c| second_difference(&o, c)).fold(0.0f64, |m, v| m.max(v.abs()))
+        })
+        .collect()
 }
 
 /// Second difference of channel `c` along three points; None where it clips.

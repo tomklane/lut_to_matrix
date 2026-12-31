@@ -27,6 +27,7 @@ pub mod spline;
 mod spline_centres;
 pub mod tables;
 mod transform;
+mod wide;
 pub mod writer;
 
 pub use params::{

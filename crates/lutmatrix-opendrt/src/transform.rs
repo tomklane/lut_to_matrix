@@ -230,7 +230,7 @@ fn eotf_pq_inverse(rgb: F3) -> F3 {
 
 /* Functions for OpenDRT */
 
-fn compress_hyperbolic_power(x: f32, s: f32, p: f32) -> f32 {
+pub(crate) fn compress_hyperbolic_power(x: f32, s: f32, p: f32) -> f32 {
     spowf(x / (x + s), p)
 }
 
@@ -245,7 +245,7 @@ fn compress_toe_quadratic(x: f32, toe: f32, inv: bool) -> f32 {
     }
 }
 
-fn compress_toe_cubic(x: f32, m: f32, w: f32, inv: bool) -> f32 {
+pub(crate) fn compress_toe_cubic(x: f32, m: f32, w: f32, inv: bool) -> f32 {
     if m == 1.0 {
         return x;
     }
@@ -343,81 +343,51 @@ fn tone_tint(xyz: F3, tsn: f32, t: &ToneTint, amt: f32) -> F3 {
 fn tone_tint_norm(tsn: f32, t: &ToneTint, amt: f32, display_gamut: DisplayGamut) -> f32 {
     let mut w = vdot(&MATRIX_P3D65_TO_XYZ, f3(1.0, 1.0, 1.0));
     w = tone_tint(w, 1.0, t, amt);
-    w = match display_gamut {
-        DisplayGamut::Rec709 => vdot(&MATRIX_XYZ_TO_REC709, w),
-        DisplayGamut::Xyz => vdot(&MATRIX_CAT_D65_TO_DCI, w),
-        _ => vdot(&MATRIX_XYZ_TO_P3D65, w),
-    };
+    w = vdot(display_matrix(display_gamut), w);
     let m = w.x.max(w.y.max(w.z));
     let n = if m > 1.0 { 1.0 / m } else { 1.0 };
     let k = tsn.max(0.0).min(1.0);
     n * k + 1.0 - k
 }
 
-/// Display gamut and creative whitepoint conversion (`display_gamut_whitepoint`), with
-/// Tone Tint after the creative white when given.
-fn display_gamut_whitepoint(
-    rgb: F3,
-    tsn: f32,
-    cwp_lm: f32,
-    display_gamut: DisplayGamut,
-    cwp: i32,
-    tint: Option<(&ToneTint, f32)>,
-) -> F3 {
-    use DisplayGamut as G;
-    // "First, convert from P3D65 to XYZ D65"
-    let mut rgb = vdot(&MATRIX_P3D65_TO_XYZ, rgb);
-    let mut cwp_neutral = rgb;
-    let cwp_f = tsn.powf(2.0 * cwp_lm);
-
+/// XYZ (after the creative white) → display RGB.
+pub(crate) fn display_matrix(display_gamut: DisplayGamut) -> &'static M3 {
     match display_gamut {
-        G::Rec709 | G::P3D65 | G::Rec2020P3Limited => match cwp {
-            0 => rgb = vdot(&MATRIX_CAT_D65_TO_D93, rgb),
-            1 => rgb = vdot(&MATRIX_CAT_D65_TO_D75, rgb),
-            3 => rgb = vdot(&MATRIX_CAT_D65_TO_D60, rgb),
-            4 => rgb = vdot(&MATRIX_CAT_D65_TO_D55, rgb),
-            5 => rgb = vdot(&MATRIX_CAT_D65_TO_D50, rgb),
-            _ => {}
-        },
-        G::P3D60 => match cwp {
-            0 => rgb = vdot(&MATRIX_CAT_D60_TO_D93, rgb),
-            1 => rgb = vdot(&MATRIX_CAT_D60_TO_D75, rgb),
-            2 => rgb = vdot(&MATRIX_CAT_D60_TO_D65, rgb),
-            4 => rgb = vdot(&MATRIX_CAT_D60_TO_D55, rgb),
-            5 => rgb = vdot(&MATRIX_CAT_D60_TO_D50, rgb),
-            _ => {}
-        },
-        G::P3Dci | G::Xyz => {
-            // "Keep "Neutral" axis as D65, don't want green midtones in P3-DCI container."
-            cwp_neutral = vdot(&MATRIX_CAT_DCI_TO_D65, rgb);
-            match cwp {
-                0 => rgb = vdot(&MATRIX_CAT_DCI_TO_D93, rgb),
-                1 => rgb = vdot(&MATRIX_CAT_DCI_TO_D75, rgb),
-                2 => rgb = cwp_neutral,
-                3 => rgb = vdot(&MATRIX_CAT_DCI_TO_D60, rgb),
-                4 => rgb = vdot(&MATRIX_CAT_DCI_TO_D55, rgb),
-                5 => rgb = vdot(&MATRIX_CAT_DCI_TO_D50, rgb),
-                _ => {}
-            }
-        }
+        DisplayGamut::Rec709 => &MATRIX_XYZ_TO_REC709,
+        DisplayGamut::Xyz => &MATRIX_CAT_D65_TO_DCI,
+        _ => &MATRIX_XYZ_TO_P3D65,
     }
+}
 
-    // "Mix between Creative Whitepoint and "neutral" axis with Creative White Range control."
-    rgb = rgb * cwp_f + cwp_neutral * (1.0 - cwp_f);
+/// The creative white's adaptation of XYZ for a display gamut (None: unchanged).
+pub(crate) fn creative_white_matrix(display_gamut: DisplayGamut, cwp: i32) -> Option<&'static M3> {
+    use DisplayGamut as G;
+    Some(match (display_gamut, cwp) {
+        (G::Rec709 | G::P3D65 | G::Rec2020P3Limited, 0) => &MATRIX_CAT_D65_TO_D93,
+        (G::Rec709 | G::P3D65 | G::Rec2020P3Limited, 1) => &MATRIX_CAT_D65_TO_D75,
+        (G::Rec709 | G::P3D65 | G::Rec2020P3Limited, 3) => &MATRIX_CAT_D65_TO_D60,
+        (G::Rec709 | G::P3D65 | G::Rec2020P3Limited, 4) => &MATRIX_CAT_D65_TO_D55,
+        (G::Rec709 | G::P3D65 | G::Rec2020P3Limited, 5) => &MATRIX_CAT_D65_TO_D50,
+        (G::P3D60, 0) => &MATRIX_CAT_D60_TO_D93,
+        (G::P3D60, 1) => &MATRIX_CAT_D60_TO_D75,
+        (G::P3D60, 2) => &MATRIX_CAT_D60_TO_D65,
+        (G::P3D60, 4) => &MATRIX_CAT_D60_TO_D55,
+        (G::P3D60, 5) => &MATRIX_CAT_D60_TO_D50,
+        (G::P3Dci | G::Xyz, 0) => &MATRIX_CAT_DCI_TO_D93,
+        (G::P3Dci | G::Xyz, 1) => &MATRIX_CAT_DCI_TO_D75,
+        (G::P3Dci | G::Xyz, 2) => &MATRIX_CAT_DCI_TO_D65,
+        (G::P3Dci | G::Xyz, 3) => &MATRIX_CAT_DCI_TO_D60,
+        (G::P3Dci | G::Xyz, 4) => &MATRIX_CAT_DCI_TO_D55,
+        (G::P3Dci | G::Xyz, 5) => &MATRIX_CAT_DCI_TO_D50,
+        _ => return None,
+    })
+}
 
-    // Tone Tint (added; not in stock OpenDRT).
-    if let Some((t, amt)) = tint {
-        rgb = tone_tint(rgb, tsn, t, amt);
-    }
-
-    rgb = match display_gamut {
-        G::Rec709 => vdot(&MATRIX_XYZ_TO_REC709, rgb),
-        G::Xyz => vdot(&MATRIX_CAT_D65_TO_DCI, rgb),
-        _ => vdot(&MATRIX_XYZ_TO_P3D65, rgb),
-    };
-
-    // "Post creative whitepoint normalization so that peak luminance does not exceed display maximum."
-        let cwp_norm: f32 = match (display_gamut, cwp) {
+/// "Post creative whitepoint normalization so that peak luminance does not exceed display
+/// maximum."
+pub(crate) fn creative_white_norm(display_gamut: DisplayGamut, cwp: i32) -> f32 {
+    use DisplayGamut as G;
+    match (display_gamut, cwp) {
         (G::Rec709, 0) => 0.744192699063,
         (G::Rec709, 1) => 0.873470832146,
         (G::Rec709, 3) => 0.955936992163,
@@ -443,7 +413,49 @@ fn display_gamut_whitepoint(
         (G::Xyz, 1) => 0.815561082617,
         (G::Xyz, c) if c >= 2 => 0.916555279740,
         _ => 1.0,
-    };
+    }
+}
+
+/// The factor of [`tone_tint_norm`] at full level.
+pub(crate) fn tone_tint_peak(t: &ToneTint, amt: f32, display_gamut: DisplayGamut) -> f32 {
+    tone_tint_norm(1.0, t, amt, display_gamut)
+}
+
+/// Display gamut and creative whitepoint conversion (`display_gamut_whitepoint`), with
+/// Tone Tint after the creative white when given.
+fn display_gamut_whitepoint(
+    rgb: F3,
+    tsn: f32,
+    cwp_lm: f32,
+    display_gamut: DisplayGamut,
+    cwp: i32,
+    tint: Option<(&ToneTint, f32)>,
+) -> F3 {
+    use DisplayGamut as G;
+    // "First, convert from P3D65 to XYZ D65"
+    let mut rgb = vdot(&MATRIX_P3D65_TO_XYZ, rgb);
+    let mut cwp_neutral = rgb;
+    let cwp_f = tsn.powf(2.0 * cwp_lm);
+
+    if matches!(display_gamut, G::P3Dci | G::Xyz) {
+        // "Keep "Neutral" axis as D65, don't want green midtones in P3-DCI container."
+        cwp_neutral = vdot(&MATRIX_CAT_DCI_TO_D65, rgb);
+    }
+    if let Some(m) = creative_white_matrix(display_gamut, cwp) {
+        rgb = vdot(m, rgb);
+    }
+
+    // "Mix between Creative Whitepoint and "neutral" axis with Creative White Range control."
+    rgb = rgb * cwp_f + cwp_neutral * (1.0 - cwp_f);
+
+    // Tone Tint (added; not in stock OpenDRT).
+    if let Some((t, amt)) = tint {
+        rgb = tone_tint(rgb, tsn, t, amt);
+    }
+
+    rgb = vdot(display_matrix(display_gamut), rgb);
+
+    let cwp_norm = creative_white_norm(display_gamut, cwp);
     // "only normalize values affected by range control"
     rgb *= cwp_norm * cwp_f + 1.0 - cwp_f;
     if let Some((t, amt)) = tint {
@@ -455,20 +467,20 @@ fn display_gamut_whitepoint(
 /// OpenDRT for one [`Config`], with the per-frame constants precomputed.
 #[derive(Debug, Clone)]
 pub struct OpenDrt {
-    cfg: Config,
-    p: LookParams,
-    cwp: i32,
-    in_to_xyz: M3,
-    ts_x0: f32,
-    ts_s: f32,
-    ts_p: f32,
-    ts_m2: f32,
-    ts_dsc: f32,
-    s_lp100: f32,
-    ts_s1: f32,
+    pub(crate) cfg: Config,
+    pub(crate) p: LookParams,
+    pub(crate) cwp: i32,
+    pub(crate) in_to_xyz: M3,
+    pub(crate) ts_x0: f32,
+    pub(crate) ts_s: f32,
+    pub(crate) ts_p: f32,
+    pub(crate) ts_m2: f32,
+    pub(crate) ts_dsc: f32,
+    pub(crate) s_lp100: f32,
+    pub(crate) ts_s1: f32,
 }
 
-fn on(v: f32) -> bool {
+pub(crate) fn on(v: f32) -> bool {
     v != 0.0
 }
 

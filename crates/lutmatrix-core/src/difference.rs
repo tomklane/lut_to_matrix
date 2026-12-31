@@ -187,9 +187,22 @@ impl Scorer {
     }
 
     pub fn delta(&self, a: &Vec3, b: &Vec3) -> f64 {
+        self.delta_prepared(&self.prepare(a), &self.prepare(b))
+    }
+
+    /// A colour as the metric compares it (CIELAB or ICtCp), to compare it more than once.
+    pub fn prepare(&self, xyz: &Vec3) -> Vec3 {
         match self.metric {
-            Metric::DeltaEItp => delta_e_itp(&xyz_nits_to_ictcp(a), &xyz_nits_to_ictcp(b)),
-            _ => delta_e_2000(&xyz_to_lab(a, &self.lab_white), &xyz_to_lab(b, &self.lab_white)),
+            Metric::DeltaEItp => xyz_nits_to_ictcp(xyz),
+            _ => xyz_to_lab(xyz, &self.lab_white),
+        }
+    }
+
+    /// [`Scorer::delta`] of two colours from [`Scorer::prepare`].
+    pub fn delta_prepared(&self, a: &Vec3, b: &Vec3) -> f64 {
+        match self.metric {
+            Metric::DeltaEItp => delta_e_itp(a, b),
+            _ => delta_e_2000(a, b),
         }
     }
 }

@@ -21,6 +21,7 @@ pub mod opendrt_match;
 pub mod preset_store;
 pub mod sample;
 pub mod spaces;
+mod work;
 
 /// The app version, defined once in the workspace `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

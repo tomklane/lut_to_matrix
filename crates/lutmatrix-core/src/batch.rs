@@ -267,6 +267,9 @@ pub fn run(
             Job::PrintAlone(p) => Some(p.feed.label()),
             _ => None,
         };
+        if let Some(m) = &mut result {
+            m.notes.extend(m.white.as_ref().and_then(|w| w.0.against_name(&name)));
+        }
         if let (Some(m), Some(l)) = (&mut result, &print_input) {
             m.notes.push(format!("print matched on its own, fed {l}"));
         }

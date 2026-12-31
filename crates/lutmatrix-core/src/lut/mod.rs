@@ -120,7 +120,7 @@ fn normalise(v: f64, min: f64, max: f64) -> f64 {
 
 /// Anything that maps LUT-input code values to output code values. Implemented by
 /// [`Lut`]; tests also use exact analytic transforms.
-pub trait Transform {
+pub trait Transform: Sync {
     fn apply_rgb(&self, rgb: &Vec3, interp: Interpolation) -> Vec3;
     /// True if `rgb` is inside the input domain.
     fn in_domain_rgb(&self, _rgb: &Vec3) -> bool {
@@ -153,7 +153,7 @@ impl Transform for Lut {
 /// An exact transform from a closure (used by tests and synthetic checks).
 pub struct FnTransform<F: Fn(&Vec3) -> Vec3>(pub F);
 
-impl<F: Fn(&Vec3) -> Vec3> Transform for FnTransform<F> {
+impl<F: Fn(&Vec3) -> Vec3 + Sync> Transform for FnTransform<F> {
     fn apply_rgb(&self, rgb: &Vec3, _interp: Interpolation) -> Vec3 {
         (self.0)(rgb)
     }

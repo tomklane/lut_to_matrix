@@ -24,7 +24,7 @@ use serde::Serialize;
 use std::sync::OnceLock;
 
 use crate::lut::{Interpolation, Lut};
-use crate::math::Vec3;
+use crate::math::{whites, Vec3};
 use crate::spaces::camera::{Keyword, CAMERA_SPACES};
 use crate::spaces::curves::ARRI_LOGC3_EIS;
 use crate::spaces::display::{
@@ -272,13 +272,14 @@ const fn kwu(text: &'static str, weight: f64, unless: &'static [&'static str]) -
 static GAMUT_KEYWORDS: &[(DisplayGamut, &[Keyword])] = &[
     (
         DisplayGamut::Rec709,
-        &[kw("rec709", 4.0), kw("bt709", 4.0), kw("itu709", 4.0), kw("r709", 3.0), kw("709", 2.0), kw("video", 0.5)],
+        &[kw("rec709", 4.0), kw("bt709", 4.0), kw("itu709", 4.0), kw("r709", 3.0), kw("709", 2.0), kw("srgb", 2.0), kw("video", 0.5)],
     ),
     (
         DisplayGamut::P3D65,
-        &[kw("p3d65", 5.0), kw("d65p3", 5.0), kw("displayp3", 4.0), kwu("p3", 1.5, &["dci", "d60"])],
+        &[kw("p3d65", 5.0), kw("d65p3", 5.0), kw("displayp3", 4.0), kwu("p3", 1.5, &["dci", "d60", "d55"])],
     ),
-    (DisplayGamut::P3Dci, &[kw("p3dci", 5.0), kwu("dcip3", 5.0, &["dcip3d65", "p3dcid65"]), kwu("dci", 3.0, &["d65"])]),
+    (DisplayGamut::P3D60, &[kw("p3d60", 5.0), kw("dcip3d60", 5.0), kw("d60p3", 5.0)]),
+    (DisplayGamut::P3Dci, &[kw("p3dci", 5.0), kwu("dcip3", 5.0, &["dcip3d65", "p3dcid65", "dcip3d60"]), kwu("dci", 3.0, &["d65", "dcip3d60"])]),
     (
         DisplayGamut::Rec2020,
         &[
@@ -432,7 +433,7 @@ pub fn detect(lut: &Lut) -> Detection {
         })
         .collect();
     let gamut_scored = or_other_side(gamut_scored, |g| other.score(GAMUT_KEYWORDS.iter().find(|k| k.0 == g).unwrap().1));
-    let output_gamut = rank(gamut_scored, DisplayGamut::Rec709, "display gamut");
+    let mut output_gamut = rank(gamut_scored, DisplayGamut::Rec709, "display gamut");
 
     // ---------------- output transfer ----------------
     let bare_gamma = |a: char, b: char| {
@@ -470,6 +471,7 @@ pub fn detect(lut: &Lut) -> Detection {
         let (tf, why) = match output_gamut.value {
             DisplayGamut::Rec709 => (Tf::G24, "Rec.709 deliverables are usually gamma 2.4 (BT.1886)"),
             DisplayGamut::P3Dci => (Tf::G26, "P3-DCI implies cinema gamma 2.6"),
+            DisplayGamut::P3D60 => (Tf::G26, "P3-D60 implies cinema gamma 2.6"),
             DisplayGamut::P3D65 => (Tf::G26, "P3-D65 is most often gamma 2.6"),
             DisplayGamut::Rec2020 => (Tf::Pq, "Rec.2020/2100 is most often PQ"),
         };
@@ -504,6 +506,24 @@ pub fn detect(lut: &Lut) -> Detection {
         notes.push("Name mentions HLG, which is not supported; choose the closest output manually.".into());
     }
 
+    // "P3 D60" can also mean a D60 white shown on a DCI projector: the LUT's own white tells.
+    if output_gamut.value == DisplayGamut::P3D60 && lut.is_3d() {
+        let top = lut.apply(&Vec3::repeat(1.0), Interpolation::Tetrahedral);
+        let off = |g| {
+            let o = OutputSpace::new(g, output_transfer.value);
+            let x = o.rgb_to_xyz() * o.decode(&top);
+            let s = x.sum();
+            (x.x / s - whites::ACES.x).hypot(x.y / s - whites::ACES.y)
+        };
+        if off(DisplayGamut::P3Dci) < 0.002 && off(DisplayGamut::P3D60) > 0.004 {
+            output_gamut.value = DisplayGamut::P3Dci;
+            output_gamut.reasons.push("its white is D60 on a DCI projector, not on a P3-D60 display".into());
+        }
+    }
+    if text.has("p3d55") {
+        output_gamut.confidence = Confidence::Low;
+        notes.push("The name says P3 with a D55 white, which isn't in the output list: colours will read too cool or green.".into());
+    }
     let output = OutputSpace::new(output_gamut.value, output_transfer.value);
 
     // ---------------- input (camera) ----------------
@@ -772,6 +792,28 @@ mod tests {
         assert_eq!(d.output_transfer.value, DisplayTransfer::Gamma { gamma: 2.6 });
         let d = detect(&named("LogC34_Look1_To_DciP3_D65_2-6_LumToZero.cube"));
         assert_eq!((d.output_gamut.value, d.output_gamut.confidence), (DisplayGamut::P3D65, Confidence::High));
+    }
+
+    #[test]
+    fn p3_whites() {
+        for (name, g) in [
+            ("Look4-N_gn_Profile_To_DciP3_D60_2-6_G1_Og1_P1_LumToZero.dat", DisplayGamut::P3D60),
+            ("Look4-N_gn_Profile_To_DciP3_D65_2-6_G1_Og1_P1_LumToZero.dat", DisplayGamut::P3D65),
+            ("Look4-N_gn_Profile_To_DciP3_2-6_G1_Og1_P1_LumToZero.dat", DisplayGamut::P3Dci),
+            ("Look4-N_gn_Profile_To_DciP3_2-6_G1_Og1_D55toD60_Bradford_P1_LumToZero.dat", DisplayGamut::P3Dci),
+            ("ACEScct_to_P3DCI_D60Sim_48nits_Gamma2_6.cube", DisplayGamut::P3Dci),
+            ("Look4-N_gn_Profile_To_sRGB_2-2_G1.dat", DisplayGamut::Rec709),
+        ] {
+            let d = detect(&named(name));
+            assert_eq!(d.output_gamut.value, g, "{name}");
+            assert!(d.output_gamut.confidence >= Confidence::Low, "{name}");
+        }
+        // A D60 white rendered in DCI codes, called "P3_D60".
+        let dci = OutputSpace::new(DisplayGamut::P3Dci, DisplayTransfer::Gamma { gamma: 2.6 });
+        let w = dci.encode(&(dci.xyz_to_rgb() * whites::ACES.to_xyz() * 88.0));
+        let mut l = named("LogC2Video_P3_D60lumfit.cube");
+        l.cube = Some(Lut3D::from_fn(2, |v| v.component_mul(&w)));
+        assert_eq!(detect(&l).output_gamut.value, DisplayGamut::P3Dci);
     }
 
     #[test]

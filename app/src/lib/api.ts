@@ -20,7 +20,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 
 export type CameraId = string;
 export type Cat = "Bradford" | "Cat02" | "None";
-export type Gamut = "rec709" | "p3_d65" | "p3_dci" | "rec2020";
+export type Gamut = "rec709" | "p3_d65" | "p3_d60" | "p3_dci" | "rec2020";
 export type Transfer = { kind: "gamma"; gamma: number } | { kind: "pq"; peak_nits: number };
 export type Confidence = "high" | "medium" | "low" | "none";
 export type Metric = "auto" | "delta_e2000" | "delta_e_itp";
@@ -309,8 +309,20 @@ export interface OpenDrtMatch {
   };
   /** The fit's noise against the LUT's (absent in older reports). */
   noise?: NoiseReport | null;
+  /** The LUT's white (its brightest gray) and the fitted preset's (absent in older reports). */
+  white?: [WhiteReading, WhiteReading] | null;
   notes: string[];
   seconds: number;
+  /** Steps taken from an earlier fit with the same LUT (absent in older reports). */
+  reused?: string[];
+}
+export interface WhiteReading {
+  x: number;
+  y: number;
+  nits: number;
+  /** "D50", "D55", "D60", "D65" or "DCI", if it is one of those. */
+  name: string | null;
+  duv: number;
 }
 /** The same camera noise through the fit, times the LUT's: 1 = as noisy, below = quieter.
  * Everything after `colour_max` is absent in reports from before 0.20. */

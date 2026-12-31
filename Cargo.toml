@@ -5,7 +5,7 @@ members = ["crates/lutmatrix-core", "crates/lutmatrix-opendrt", "crates/lutmatri
 # The single source of truth for the app version. Every crate (and the Tauri
 # app, from stage 4) inherits it; it is stamped into every exported DCTL.
 [workspace.package]
-version = "0.22.0"
+version = "0.23.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["tomklane"]
@@ -20,6 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
+rayon = "1.10"
 regex = "1"
 # Chart stills (TIFF, OpenEXR, PNG, JPEG); exr directly for its header attributes.
 image = { version = "0.25", default-features = false, features = ["tiff", "exr", "png", "jpeg"] }
