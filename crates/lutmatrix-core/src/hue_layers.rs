@@ -23,24 +23,25 @@
 use std::collections::BTreeSet;
 
 use lutmatrix_opendrt::film::{layer_min_det, FILM_LAYERS, FILM_MIN_DET};
-use lutmatrix_opendrt::poly::{Unproven, POLY_LEVELS, POLY_TERMS};
+use lutmatrix_opendrt::poly::{basis, Unproven, POLY_LEVELS, POLY_TERMS};
 use lutmatrix_opendrt::shape::HUE_SHAPE_NC;
 use lutmatrix_opendrt::spline::move_ratios;
 use lutmatrix_opendrt::{Config, HueLayers, LookParams, OpenDrt, ToneParams};
 use nalgebra::{DMatrix, DVector};
 
 use crate::difference::Scorer;
-use crate::hue_spline::{second_difference, six_det, uniform, weights, V3};
+use crate::hue_spline::{second_difference, sharpness, six_det, uniform, weights, V3};
 use crate::math::{whites, Vec3};
-use crate::opendrt_match::{camera_noise, code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_response, parallel_map, roughness, roughness_lines, to_di, Vars, FOLD_MARGIN};
+use crate::opendrt_match::{boxed_step, open_ended, code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, roughness, roughness_lines, to_di, Vars, FOLD_MARGIN};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::{InputSpace, OutputSpace};
+use crate::work::{parallel_map, render};
 
 /// Rounds of scan and refit; LM steps in the first and in later ones.
 const ROUNDS: usize = 9;
 const STEPS: (usize, usize) = (50, 30);
 /// Turning points the film layers start from, in stops from middle gray: every pair is
-/// tried in the first round and the closest carried on.
+/// carried through, and the closest kept.
 const STARTS: [[f64; 2]; 2] = [[-4.0, 4.0], [-2.0, 2.0]];
 /// Penalty weights: noise ratio above the limit, fold determinant, second difference,
 /// relative luminance drop per ⅛ stop, the polynomials' volume, a film layer's determinant.
@@ -76,6 +77,8 @@ const COEF: f64 = 6.0;
 /// Steps of the numeric derivatives: unknowns (unit ranges), and the shift.
 const STEP: f64 = 2e-3;
 const H: f64 = 4e-3;
+/// Terms per job.
+const BLOCK: usize = 128;
 
 pub(crate) struct LayerFit<'a> {
     /// The finished ordinary fit, with Fourier curves.
@@ -100,7 +103,6 @@ pub(crate) struct LayerFit<'a> {
     pub noise_cap: Option<f64>,
     pub fold_grid: &'a [[f32; 3]],
     pub stock_roughness: f64,
-    pub threads: usize,
 }
 
 /// Training colours, camera-linear: grays, and 24 hues × 12–95 % of the camera limit, at
@@ -120,20 +122,31 @@ pub(crate) fn training(input: &InputSpace, ring_space: &InputSpace, output: &Out
         .collect()
 }
 
+/// ΔE that a unit of noise ratio above the second number is worth, on a run's noisiest
+/// colour, when runs are compared.
+const NOISY: f64 = 0.25;
+const NOISY_FROM: f64 = 1.3;
+
+/// A start, and each round's mean error and unknowns.
+type Run = (Vec<f64>, Vec<(f64, Vec<f64>)>);
+
 /// How a point is rendered: Hue Shaping at full, half, or off; then, at full, with each
 /// stock tonescale (index − 2).
 type At = usize;
 const FULL: At = 0;
 const HALF: At = 1;
 const OFF: At = 2;
-const VARIANTS: usize = 3 + 13;
+const LOOKS: usize = 3 + 13;
+/// Each of those again without the final clamp, for folds ([`crate::opendrt_match::fold_measure`]).
+const VARIANTS: usize = 2 * LOOKS;
 
 fn variant(c: &Config, at: At) -> Config {
     match at {
         FULL => *c,
         HALF => at_amount(c, 0.5),
         OFF => off(c),
-        t => with_tone(c, t - OFF),
+        t if t < LOOKS => with_tone(c, t - OFF),
+        t => open_ended(&variant(c, t - LOOKS)),
     }
 }
 
@@ -172,7 +185,7 @@ struct Limits {
 /// Points found by the scans, as indices.
 #[derive(Default)]
 struct Sets {
-    folds: [BTreeSet<usize>; VARIANTS],
+    folds: [BTreeSet<usize>; LOOKS],
     /// With Hue Shaping on, and off.
     lines: [BTreeSet<usize>; 2],
     drops: [BTreeSet<usize>; 2],
@@ -205,25 +218,41 @@ fn as_f64(c: [f32; 3]) -> V3 {
     c.map(|v| v as f64)
 }
 
-/// Per level and term, the polynomial basis at the state before the polynomials.
-fn poly_basis(r: [f32; 3], tsn: f32) -> [f64; POLY_LEVELS * POLY_TERMS] {
-    // The shift is linear in the coefficients: read the basis off unit coefficients.
-    let mut o = [0.0; POLY_LEVELS * POLY_TERMS];
-    let mut p = lutmatrix_opendrt::HuePoly::default();
-    for t in 0..POLY_TERMS {
-        // Three levels at a time: one per output.
-        for l0 in (0..POLY_LEVELS).step_by(3) {
-            for k in 0..3.min(POLY_LEVELS - l0) {
-                p.c[l0 + k][t][k] = 1.0;
-            }
-            let s = p.shift(r, tsn, 1.0);
-            for k in 0..3.min(POLY_LEVELS - l0) {
-                o[(l0 + k) * POLY_TERMS + t] = s[k] as f64;
-                p.c[l0 + k][t][k] = 0.0;
+/// A point that moves active rows: its input and output code, the first of its rows, and
+/// each row's slope by the code.
+type Active = ([f32; 3], V3, usize, Vec<V3>);
+
+/// Output codes and slopes: what [`LayerFit::solve`] keeps of the terms' points, in order.
+struct Points {
+    /// Where each term's points start.
+    first: Vec<usize>,
+    /// The points of each variant: which they are, and their input.
+    of: Vec<(Vec<usize>, Vec<[f32; 3]>)>,
+    count: usize,
+}
+
+impl Points {
+    fn new(terms: &[&Term]) -> Points {
+        let mut p = Points { first: Vec::with_capacity(terms.len()), of: vec![(Vec::new(), Vec::new()); VARIANTS], count: 0 };
+        for t in terms {
+            p.first.push(p.count);
+            let of = &mut p.of[t.at];
+            of.0.extend(p.count..p.count + t.pts.len());
+            of.1.extend(&t.pts);
+            p.count += t.pts.len();
+        }
+        p
+    }
+
+    fn codes(&self, d: &Drts) -> Vec<V3> {
+        let mut out = vec![[0.0; 3]; self.count];
+        for (at, (which, pts)) in self.of.iter().enumerate().filter(|(_, p)| !p.0.is_empty()) {
+            for (i, c) in which.iter().zip(render(d.get(at), pts)) {
+                out[*i] = as_f64(c);
             }
         }
+        out
     }
-    o
 }
 
 impl LayerFit<'_> {
@@ -334,7 +363,7 @@ impl LayerFit<'_> {
                 }
             }
             let w = lim.volume;
-            rows.extend(parallel_map(dom, self.threads, |&[x, y, z]| {
+            rows.extend(parallel_map(dom, |&[x, y, z]| {
                 let r = w * (VOLUME_MARGIN - l.poly.volume(x, y, z));
                 if r <= 0.0 {
                     return (Vec::new(), 0.0);
@@ -359,11 +388,16 @@ impl LayerFit<'_> {
             }));
             rows
         };
-        let codes = |d: &Drts, t: &Term| -> Vec<V3> { t.pts.iter().map(|p| as_f64(d.get(t.at).apply(*p))).collect() };
+        let points = Points::new(terms);
+        let blocks: Vec<usize> = (0..terms.len()).step_by(BLOCK).collect();
+        let block = |s: usize| s..(s + BLOCK).min(terms.len());
         let cost = |u: &[f64]| -> f64 {
-            let d = Drts::new(&self.config(vars, u), &used);
-            let a: f64 = parallel_map(terms, self.threads, |t| self.residuals(t.kind, &codes(&d, t), lim).iter().map(|v| v * v).sum::<f64>()).iter().sum();
-            a + own(u, false).iter().map(|r| r.1 * r.1).sum::<f64>()
+            let o = points.codes(&Drts::new(&self.config(vars, u), &used));
+            let a = parallel_map(&blocks, |&s| {
+                let of = |i: usize| &o[points.first[i]..points.first[i] + terms[i].pts.len()];
+                block(s).map(|i| self.residuals(terms[i].kind, of(i), lim).iter().map(|v| v * v).sum::<f64>()).sum::<f64>()
+            });
+            a.iter().sum::<f64>() + own(u, false).iter().map(|r| r.1 * r.1).sum::<f64>()
         };
 
         let (mut c0, mut mu, mut slow) = (cost(&u), 1e-2, 0);
@@ -385,77 +419,93 @@ impl LayerFit<'_> {
                     (h, Drts::new(&self.config(vars, &w), &used))
                 })
                 .collect();
-            // Slopes of a point's code by every unknown, added to rows with `g`[row]·code.
-            let point = |t: &Term, p: [f32; 3], o: &V3, g: &[V3], rows: &mut [Vec<f64>]| {
-                let mut add = |k: usize, s: V3| {
-                    for (row, g) in rows.iter_mut().zip(g) {
-                        row[k] += g[0] * s[0] + g[1] * s[1] + g[2] * s[2];
-                    }
-                };
-                // With Hue Shaping off, only the look matters.
-                for (k, (h, m)) in moved.iter().enumerate().take(if t.at == OFF { nl } else { np }) {
-                    let q = as_f64(m.get(t.at).apply(p));
-                    add(k, std::array::from_fn(|c| (q[c] - o[c]) / h));
-                }
-                if t.at == OFF {
-                    return;
-                }
-                let (d, amt) = (d.get(t.at), if t.at == HALF { 0.5 } else { 1.0 });
-                let (r, tsn) = d.ratios(p);
-                let js: [V3; 3] = std::array::from_fn(|k| {
-                    let f = |s: f64| {
-                        let mut e = [0f64; 3];
-                        e[k] = s;
-                        as_f64(d.from_ratios(move_ratios(r, e[0] as f32, e[1] as f32), tsn * (e[2] as f32).exp2()))
-                    };
-                    let (a, b) = (f(H), f(-H));
-                    std::array::from_fn(|c| (a[c] - b[c]) / (2.0 * H))
-                });
-                let (r, tsn) = bare.get(t.at).ratios(p);
-                for (i, b) in poly_basis(r, tsn).into_iter().enumerate() {
-                    if b != 0.0 {
-                        for k in 0..3 {
-                            add(np + 3 * i + k, js[k].map(|v| COEF * amt * b * v));
-                        }
-                    }
-                }
-            };
-            let block = 128;
-            let starts: Vec<usize> = (0..terms.len()).step_by(block).collect();
-            let parts: Vec<Option<(DMatrix<f64>, DVector<f64>)>> = parallel_map(&starts, self.threads, |&s| {
-                let (mut j, mut res) = (Vec::new(), Vec::new());
-                for t in &terms[s..(s + block).min(terms.len())] {
-                    let o = codes(&d, t);
+            let codes = points.codes(&d);
+            let parts: Vec<Option<(DMatrix<f64>, DVector<f64>)>> = parallel_map(&blocks, |&s| {
+                // Active rows, and the points that move them with the rows' slopes by the
+                // point's code.
+                let mut res = Vec::new();
+                let mut active: Vec<Vec<Active>> = vec![Vec::new(); VARIANTS];
+                for i in block(s) {
+                    let t = terms[i];
+                    let mut o = codes[points.first[i]..points.first[i] + t.pts.len()].to_vec();
                     let r = self.residuals(t.kind, &o, lim);
                     let act: Vec<usize> = (0..3).filter(|&a| r[a] != 0.0).collect();
                     if act.is_empty() {
                         continue;
                     }
-                    let mut rows = vec![vec![0.0; n]; act.len()];
                     for (k, p) in t.pts.iter().enumerate() {
-                        // Slopes of the residuals by this point's code.
                         let mut g = vec![[0.0; 3]; act.len()];
                         for c in 0..3 {
-                            let (mut a, mut b) = (o.clone(), o.clone());
-                            a[k][c] += 1e-6;
-                            b[k][c] -= 1e-6;
-                            let (a, b) = (self.residuals(t.kind, &a, lim), self.residuals(t.kind, &b, lim));
+                            let v = o[k][c];
+                            o[k][c] = v + 1e-6;
+                            let a = self.residuals(t.kind, &o, lim);
+                            o[k][c] = v - 1e-6;
+                            let b = self.residuals(t.kind, &o, lim);
+                            o[k][c] = v;
                             for (g, &i) in g.iter_mut().zip(&act) {
                                 g[c] = (a[i] - b[i]) / 2e-6;
                             }
                         }
                         if g.iter().flatten().any(|v| *v != 0.0) {
-                            point(t, *p, &o[k], &g, &mut rows);
+                            active[t.at].push((*p, o[k], res.len(), g));
                         }
                     }
-                    j.extend(rows.into_iter().flatten().map(|v| if v.is_finite() { v } else { 0.0 }));
                     res.extend(act.iter().map(|&a| r[a]));
                 }
                 if res.is_empty() {
                     return None;
                 }
-                let j = DMatrix::from_row_slice(res.len(), n, &j);
-                Some((j.tr_mul(&j), j.tr_mul(&DVector::from_vec(res))))
+                let mut j = DMatrix::<f64>::zeros(res.len(), n);
+                for (at, active) in active.iter().enumerate().filter(|(_, a)| !a.is_empty()) {
+                    let pts: Vec<[f32; 3]> = active.iter().map(|a| a.0).collect();
+                    // Slopes of a point's code by an unknown, times the rows' slopes by the code.
+                    let mut add = |k: usize, (_, _, row, g): &Active, s: V3| {
+                        for (i, g) in g.iter().enumerate() {
+                            j[(row + i, k)] += g[0] * s[0] + g[1] * s[1] + g[2] * s[2];
+                        }
+                    };
+                    // With Hue Shaping off, only the look matters.
+                    for (k, (h, m)) in moved.iter().enumerate().take(if at % LOOKS == OFF { nl } else { np }) {
+                        for (a, q) in active.iter().zip(m.get(at).apply_all(&pts)) {
+                            add(k, a, std::array::from_fn(|c| (q[c] as f64 - a.1[c]) / h));
+                        }
+                    }
+                    if at % LOOKS == OFF {
+                        continue;
+                    }
+                    // By the polynomials' coefficients: through the shift they add.
+                    let (d, amt) = (d.get(at), if at % LOOKS == HALF { 0.5 } else { 1.0 });
+                    let around: Vec<([f32; 3], f32)> = d
+                        .ratios_all(&pts)
+                        .into_iter()
+                        .flat_map(|(r, tsn)| {
+                            (0..6).map(move |i| {
+                                let mut e = [0f64; 3];
+                                e[i / 2] = if i % 2 == 0 { H } else { -H };
+                                (move_ratios(r, e[0] as f32, e[1] as f32), tsn * (e[2] as f32).exp2())
+                            })
+                        })
+                        .collect();
+                    let moved = d.from_ratios_all(&around);
+                    for ((a, q), (r, tsn)) in active.iter().zip(moved.chunks(6)).zip(bare.get(at).ratios_all(&pts)) {
+                        let js: [V3; 3] =
+                            std::array::from_fn(|k| std::array::from_fn(|c| (q[2 * k][c] as f64 - q[2 * k + 1][c] as f64) / (2.0 * H)));
+                        let (level, w, m) = basis(r, tsn);
+                        for (l, w) in w.iter().enumerate() {
+                            for (t, m) in m.iter().enumerate() {
+                                let b = (w * m) as f64;
+                                if b != 0.0 {
+                                    for k in 0..3 {
+                                        add(np + 3 * ((level + l) * POLY_TERMS + t) + k, a, js[k].map(|v| COEF * amt * b * v));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                j.iter_mut().filter(|v| !v.is_finite()).for_each(|v| *v = 0.0);
+                let t = j.transpose();
+                Some((&t * &j, &t * DVector::from_vec(res)))
             });
             let (mut h, mut g) = (DMatrix::zeros(n, n), DVector::zeros(n));
             for (a, b) in parts.into_iter().flatten() {
@@ -473,18 +523,11 @@ impl LayerFit<'_> {
             let free: Vec<usize> = (0..n).filter(|&k| !((u[k] <= 0.0 && g[k] > 0.0) || (u[k] >= 1.0 && g[k] < 0.0))).collect();
             let mut gain = 0.0;
             for _ in 0..10 {
-                let a = DMatrix::from_fn(free.len(), free.len(), |x, y| {
-                    h[(free[x], free[y])] + if x == y { mu * (h[(free[x], free[x])] + 1e-3) } else { 0.0 }
-                });
-                let Some(ch) = a.cholesky() else {
+                let Some(s) = boxed_step(&h, &g, (mu, 1e-3), &u, &free) else {
                     mu *= 8.0;
                     continue;
                 };
-                let s = ch.solve(&DVector::from_iterator(free.len(), free.iter().map(|&k| g[k])));
-                let mut w = u.clone();
-                for (x, &k) in free.iter().enumerate() {
-                    w[k] = (w[k] - s[x]).clamp(0.0, 1.0);
-                }
+                let w: Vec<f64> = u.iter().zip(&s).map(|(u, s)| (u + s).clamp(0.0, 1.0)).collect();
                 let c = cost(&w);
                 if c < c0 {
                     gain = (c0 - c) / c0;
@@ -527,7 +570,6 @@ impl LayerFit<'_> {
             }
             (u0, u)
         };
-        let (mut u0, mut u) = start(STARTS[0]);
         let lines = roughness_lines(&self.ring_space, 33);
         let steps: Vec<[[f32; 3]; 2]> =
             exposure_sweeps(&self.ring_space, &self.output).iter().flat_map(|(_, s)| s.windows(2).map(|w| [w[0], w[1]]).collect::<Vec<_>>()).collect();
@@ -552,126 +594,140 @@ impl LayerFit<'_> {
             base_terms.push(Term { kind: Kind::Colour(i, w * W_OFF), at: OFF, pts: vec![self.di(c)] });
         }
         let noise_term = |c: &Vec3, r: (f64, f64)| -> Option<Term> {
-            let pts = (0..6).map(|k| {
-                let mut p = *c;
-                p[k / 2] += camera_noise(c[k / 2]) * if k % 2 == 0 { 1.0 } else { -1.0 };
-                self.di(&p)
-            });
-            (r.0 > 1e-6 && r.1 > 1e-6).then(|| Term { kind: Kind::Noise(r), at: FULL, pts: pts.collect() })
+            (r.0 > 1e-6 && r.1 > 1e-6).then(|| Term { kind: Kind::Noise(r), at: FULL, pts: noise_six(c).map(|p| self.di(&p)).to_vec() })
         };
         if self.noise_limit > 0.0 || self.noise_cap.is_some() {
             base_terms.extend(self.noise_pts.iter().zip(self.noise_ref).filter_map(|(c, r)| noise_term(c, *r)));
         }
 
-        let mut sets = Sets::default();
-        let mut rounds: Vec<(f64, Vec<f64>)> = Vec::new();
-        for round in 0..ROUNDS {
-            let up = 2f64.powi(round.saturating_sub(3) as i32);
-            let nw = W_NOISE * self.noise_limit;
-            let cap_w = if self.noise_cap.is_some() { W_NOISE * up } else { 0.0 };
-            let lim = Limits {
-                noise: [(self.noise_cap.map_or(NOISE_MARGIN, |c| (c - 0.01).min(NOISE_MARGIN)), nw.max(cap_w)), (NOISE_MARGIN, 0.5 * nw)],
-                fold: W_FOLD * up,
-                sharp: W_SHARP * up,
-                sharp_cap,
-                drop: W_DROP * up,
-                volume: W_VOLUME * up,
-            };
-            let mut extra: Vec<Term> = Vec::new();
-            for (at, set) in sets.folds.iter().enumerate() {
-                extra.extend(set.iter().map(|&i| {
-                    let p = self.fold_grid[i];
-                    let pts = (0..6).map(|k| {
-                        let mut q = p;
-                        q[k / 2] += if k % 2 == 0 { 4e-3 } else { -4e-3 };
-                        q
-                    });
-                    Term { kind: Kind::Fold, at, pts: pts.collect() }
-                }));
-            }
-            for (k, at) in [FULL, OFF].into_iter().enumerate() {
-                extra.extend(sets.lines[k].iter().map(|&i| Term { kind: Kind::Sharp, at, pts: lines[i].to_vec() }));
-                extra.extend(sets.drops[k].iter().map(|&i| Term { kind: Kind::Drop, at, pts: steps[i].to_vec() }));
-            }
-            extra.extend(sets.noise.iter().filter_map(|&i| noise_term(&self.cap_pts[i], self.cap_ref[i])));
-            let terms: Vec<&Term> = base_terms.iter().chain(&extra).collect();
-            let dom: Vec<V3> = domain.iter().chain(&sets.volume).copied().collect();
+        // Every start is carried through all its rounds, with its own penalty points: the fit has
+        // many near-equal valleys, and which one is closest shows only at the end.
+        let run = |turns: [f64; 2]| -> Run {
+            let (u0, mut u) = start(turns);
+            let mut sets = Sets::default();
+            let mut rounds: Vec<(f64, Vec<f64>)> = Vec::new();
+            for round in 0..ROUNDS {
+                let up = 2f64.powi(round.saturating_sub(3) as i32);
+                let nw = W_NOISE * self.noise_limit;
+                let cap_w = if self.noise_cap.is_some() { W_NOISE * up } else { 0.0 };
+                let lim = Limits {
+                    noise: [(self.noise_cap.map_or(NOISE_MARGIN, |c| (c - 0.01).min(NOISE_MARGIN)), nw.max(cap_w)), (NOISE_MARGIN, 0.5 * nw)],
+                    fold: W_FOLD * up,
+                    sharp: W_SHARP * up,
+                    sharp_cap,
+                    drop: W_DROP * up,
+                    volume: W_VOLUME * up,
+                };
+                let mut extra: Vec<Term> = Vec::new();
+                for (at, set) in sets.folds.iter().enumerate() {
+                    extra.extend(set.iter().map(|&i| {
+                        let p = self.fold_grid[i];
+                        let pts = (0..6).map(|k| {
+                            let mut q = p;
+                            q[k / 2] += if k % 2 == 0 { 4e-3 } else { -4e-3 };
+                            q
+                        });
+                        Term { kind: Kind::Fold, at: at + LOOKS, pts: pts.collect() }
+                    }));
+                }
+                for (k, at) in [FULL, OFF].into_iter().enumerate() {
+                    extra.extend(sets.lines[k].iter().map(|&i| Term { kind: Kind::Sharp, at, pts: lines[i].to_vec() }));
+                    extra.extend(sets.drops[k].iter().map(|&i| Term { kind: Kind::Drop, at, pts: steps[i].to_vec() }));
+                }
+                extra.extend(sets.noise.iter().filter_map(|&i| noise_term(&self.cap_pts[i], self.cap_ref[i])));
+                let terms: Vec<&Term> = base_terms.iter().chain(&extra).collect();
+                let dom: Vec<V3> = domain.iter().chain(&sets.volume).copied().collect();
 
-            let solve = |u0: &[f64], u: Vec<f64>, steps: usize| self.solve(&vars, u0, u, &terms, &dom, &lim, steps);
-            if round == 0 {
-                let mut best = f64::INFINITY;
-                for t in STARTS {
-                    let (a, b) = start(t);
-                    let (b, c) = solve(&a, b, STEPS.0);
-                    if c < best {
-                        (u0, u, best) = (a, b, c);
+                let n = if round == 0 { STEPS.0 } else { STEPS.1 };
+                u = self.solve(&vars, &u0, u, &terms, &dom, &lim, n).0;
+
+                // Scans: anything over a limit joins its penalty set.
+                let cfg = self.config(&vars, &u);
+                let mut over = 0;
+                for (at, set) in sets.folds.iter_mut().enumerate() {
+                    let c = variant(&cfg, at);
+                    let near = fold_scan(&c, self.fold_grid, FOLD_MARGIN);
+                    if !near.is_empty() {
+                        over += self.folds(&c);
+                        // Neighbours fold together: a few hundred spread points hold them all, and
+                        // the next scan adds any that slip through.
+                        let step = near.len().div_ceil(FOLD_POINTS);
+                        set.extend(near.into_iter().step_by(step));
                     }
                 }
-            } else {
-                u = solve(&u0, u, STEPS.1).0;
-            }
-
-            // Scans: anything over a limit joins its penalty set.
-            let cfg = self.config(&vars, &u);
-            let mut over = 0;
-            for (at, set) in sets.folds.iter_mut().enumerate() {
-                let c = variant(&cfg, at);
-                let near = fold_scan(&c, self.fold_grid, FOLD_MARGIN, self.threads);
-                if !near.is_empty() {
-                    over += self.folds(&c);
-                    // Neighbours fold together: a few hundred spread points hold them all, and
-                    // the next scan adds any that slip through.
-                    let step = near.len().div_ceil(FOLD_POINTS);
-                    set.extend(near.into_iter().step_by(step));
+                for (k, at) in [FULL, OFF].into_iter().enumerate() {
+                    let d = OpenDrt::new(&variant(&cfg, at));
+                    let sharp = sharpness(&d, &lines);
+                    over += sharp.iter().filter(|v| **v > 1.05 * self.stock_roughness).count();
+                    sets.lines[k].extend((0..lines.len()).filter(|&i| sharp[i] > 0.9 * self.stock_roughness));
+                    let falls: Vec<f64> = render(&d, steps.as_flattened())
+                        .chunks(2)
+                        .map(|o| {
+                            let y = [code_nits(&self.output, o[0]), code_nits(&self.output, o[1])];
+                            (y[0] - y[1]) / (y[0] + 0.05)
+                        })
+                        .collect();
+                    over += falls.iter().filter(|v| **v > 1.5e-3).count();
+                    sets.drops[k].extend((0..steps.len()).filter(|&i| falls[i] > 5e-4));
+                }
+                if let Some(cap) = self.noise_cap {
+                    let r = self.noise_ratios(&cfg);
+                    over += r.iter().filter(|v| **v > cap * 1.005).count();
+                    sets.noise.extend((0..r.len()).filter(|&i| r[i] > cap - 0.01));
+                } else if self.noise_limit > 0.0 {
+                    // Without a cap, the finer grid's noisiest colours still count like the
+                    // limit's own points: a single colour can be noisy between those.
+                    let r = self.noise_ratios(&cfg);
+                    over += usize::from(round < 2 && r.iter().any(|v| *v > NOISY_FROM));
+                    sets.noise.extend((0..r.len()).filter(|&i| r[i] > NOISY_FROM - 0.1));
+                }
+                if let Err(e) = self.layers(&vars, &u).poly.prove() {
+                    over += 1;
+                    if let Unproven::Fold { at, .. } = e {
+                        sets.volume.push(at);
+                    }
+                }
+                rounds.push((self.error(&cfg), u.clone()));
+                if over == 0 {
+                    break;
                 }
             }
-            for (k, at) in [FULL, OFF].into_iter().enumerate() {
-                let d = OpenDrt::new(&variant(&cfg, at));
-                let sharp = parallel_map(&lines, self.threads, |l| {
-                    let o = l.map(|p| as_f64(d.apply(p)));
-                    (0..3).filter_map(|c| second_difference(&o, c)).fold(0.0f64, |m, v| m.max(v.abs()))
-                });
-                over += sharp.iter().filter(|v| **v > 1.05 * self.stock_roughness).count();
-                sets.lines[k].extend((0..lines.len()).filter(|&i| sharp[i] > 0.9 * self.stock_roughness));
-                let falls = parallel_map(&steps, self.threads, |s| {
-                    let y = s.map(|p| code_nits(&self.output, d.apply(p)));
-                    (y[0] - y[1]) / (y[0] + 0.05)
-                });
-                over += falls.iter().filter(|v| **v > 1.5e-3).count();
-                sets.drops[k].extend((0..steps.len()).filter(|&i| falls[i] > 5e-4));
-            }
-            if let Some(cap) = self.noise_cap {
-                let r = self.noise_ratios(&cfg);
-                over += r.iter().filter(|v| **v > cap * 1.005).count();
-                sets.noise.extend((0..r.len()).filter(|&i| r[i] > cap - 0.01));
-            }
-            if let Err(e) = self.layers(&vars, &u).poly.prove() {
-                over += 1;
-                if let Unproven::Fold { at, .. } = e {
-                    sets.volume.push(at);
-                }
-            }
-            rounds.push((self.error(&cfg), u.clone()));
-            if over == 0 {
-                break;
-            }
-        }
-
-        // The closest round that makes nothing worse than the ordinary fit; if none does, the
-        // last one (the one held hardest) moved back towards it.
+            (u0, rounds)
+        };
         let gates = self.gates();
-        let last = self.problem(&self.config(&vars, &u), &gates);
-        let Some(why) = last else { return Ok(self.config(&vars, &u)) };
-        rounds.pop();
-        rounds.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let back = [0.9, 0.75, 0.5].map(|k| u.iter().zip(&u0).map(|(a, b)| b + k * (a - b)).collect::<Vec<f64>>());
-        for w in rounds.into_iter().map(|r| r.1).chain(back) {
-            let c = self.config(&vars, &w);
-            if self.problem(&c, &gates).is_none() {
-                return Ok(c);
+        let end = |r: &Run| r.1.last().map(|r| self.config(&vars, &r.1));
+        // How good a run's end is: its error, and its noisiest colour.
+        let grade = |r: &Run| -> f64 {
+            let (Some((e, _)), Some(c)) = (r.1.last(), end(r)) else { return f64::MAX };
+            e + NOISY * (self.noise_ratios(&c).into_iter().fold(0.0, f64::max) - NOISY_FROM).max(0.0)
+        };
+        let runs: Vec<Run> = parallel_map(&STARTS, |t| run(*t));
+        let mut graded: Vec<(f64, Run)> = runs.into_iter().map(|r| (grade(&r), r)).collect();
+        graded.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut runs: Vec<Run> = graded.into_iter().map(|g| g.1).collect();
+
+        // The closest run's last round, if it makes nothing worse than the ordinary fit; then
+        // the next run's; then the closest earlier round that doesn't; then the last rounds
+        // (the ones held hardest) moved back towards the ordinary fit.
+        let mut tries: Vec<Vec<f64>> = runs.iter_mut().filter_map(|r| r.1.pop()).map(|r| r.1).collect();
+        let back: Vec<Vec<f64>> = runs
+            .iter()
+            .zip(&tries)
+            .flat_map(|((u0, _), u)| [0.9, 0.75, 0.5].map(|k| u.iter().zip(u0).map(|(a, b)| b + k * (a - b)).collect()))
+            .collect();
+        let mut earlier: Vec<(f64, Vec<f64>)> = runs.into_iter().flat_map(|r| r.1).collect();
+        earlier.sort_by(|a, b| a.0.total_cmp(&b.0));
+        tries.extend(earlier.into_iter().map(|r| r.1));
+        tries.extend(back);
+        let mut why = None;
+        for u in tries {
+            let c = self.config(&vars, &u);
+            match self.problem(&c, &gates) {
+                None => return Ok(c),
+                Some(w) => why = why.or(Some(w)),
             }
         }
-        Err(why)
+        Err(why.unwrap_or_default())
     }
 
     fn is_gray(&self, cam: &Vec3) -> bool {
@@ -687,24 +743,27 @@ impl LayerFit<'_> {
     /// Brightness noise ratio to the LUT's at every point of the cap's grid.
     fn noise_ratios(&self, cfg: &Config) -> Vec<f64> {
         let d = OpenDrt::new(cfg);
-        let f = |c: &Vec3| Vec3::from(self.lab(as_f64(d.apply(self.di(c)))));
-        parallel_map(&(0..self.cap_pts.len()).collect::<Vec<_>>(), self.threads, |&i| {
-            let l = self.cap_ref[i].0;
-            if l > 1e-6 { noise_response(&f, &self.cap_pts[i]).0 / l } else { 0.0 }
+        let blocks: Vec<usize> = (0..self.cap_pts.len()).step_by(64).collect();
+        parallel_map(&blocks, |&s| {
+            let e = (s + 64).min(self.cap_pts.len());
+            let six: Vec<[f32; 3]> = self.cap_pts[s..e].iter().flat_map(noise_six).map(|c| self.di(&c)).collect();
+            let lab: Vec<Vec3> = d.apply_all(&six).iter().map(|o| Vec3::from(self.lab(as_f64(*o)))).collect();
+            let r = lab.chunks(6).zip(&self.cap_ref[s..e]);
+            r.map(|(v, r)| if r.0 > 1e-6 { noise_of(v).0 / r.0 } else { 0.0 }).collect::<Vec<_>>()
         })
+        .concat()
     }
 
     /// Mean ΔE over the training colours.
     pub fn error(&self, cfg: &Config) -> f64 {
         let d = OpenDrt::new(cfg);
-        let e = parallel_map(&(0..self.cams.len()).collect::<Vec<_>>(), self.threads, |&i| {
-            self.scorer.delta(&self.xyz(as_f64(d.apply(self.di(&self.cams[i])))), &self.targets[i])
-        });
+        let o = render(&d, &self.cams.iter().map(|c| self.di(c)).collect::<Vec<_>>());
+        let e: Vec<f64> = o.iter().zip(self.targets).map(|(o, t)| self.scorer.delta(&self.xyz(as_f64(*o)), t)).collect();
         e.iter().map(|v| if v.is_finite() { *v } else { 1e3 }).sum::<f64>() / e.len() as f64
     }
 
     fn folds(&self, c: &Config) -> usize {
-        fold_scan(c, self.fold_grid, 0.0, self.threads).len()
+        fold_scan(c, self.fold_grid, 0.0).len()
     }
 
     fn gates(&self) -> Gates {

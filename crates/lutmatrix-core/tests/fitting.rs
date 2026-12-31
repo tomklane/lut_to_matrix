@@ -79,7 +79,7 @@ fn run(lut: &Lut, input: InputSpace, output: OutputSpace, s: &Settings) -> Analy
     analyze(lut, input, output, s, None).expect("analysis")
 }
 
-fn run_exact(f: impl Fn(&Vec3) -> Vec3, input: InputSpace, output: OutputSpace, s: &Settings) -> Analysis {
+fn run_exact(f: impl Fn(&Vec3) -> Vec3 + Sync, input: InputSpace, output: OutputSpace, s: &Settings) -> Analysis {
     analyze_transform(&FnTransform(f), input, output, s, None).expect("analysis")
 }
 

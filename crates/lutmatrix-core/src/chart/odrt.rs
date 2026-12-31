@@ -23,7 +23,7 @@ use super::fit::Exposure;
 use super::{srgb8, ChartAnalysis};
 use crate::difference::{Metric, Scorer};
 use crate::math::{whites, Vec3};
-use crate::opendrt_match::{bounded_lm, safety_checks, threads, to_di, Safety, Vars, NEUTRAL};
+use crate::opendrt_match::{bounded_lm, safety_checks, to_di, Safety, Vars, NEUTRAL};
 use crate::spaces::{CameraSpaceId, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
 
 /// Display encodings offered for chart presets: (OpenDRT Display Encoding Preset index,
@@ -196,7 +196,6 @@ pub fn fit_opendrt_chart(a: &ChartAnalysis, s: &OdrtChartSettings) -> Result<Odr
     if !fit_grey {
         frozen.push("grey".into());
     }
-    let nthreads = threads(s.threads);
     let ring_space = InputSpace::new(CameraSpaceId::ArriLogC3Awg3);
     let run = |frozen: &[String]| -> Config {
         let vars = Vars::new(frozen);
@@ -214,7 +213,7 @@ pub fn fit_opendrt_chart(a: &ChartAnalysis, s: &OdrtChartSettings) -> Result<Odr
             r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
             r
         };
-        let u = bounded_lm(u0.clone(), &resid, s.max_iterations, nthreads);
+        let u = bounded_lm(u0.clone(), &resid, s.max_iterations);
         vars.apply(&cfg0, &u)
     };
     let mut notes = Vec::new();

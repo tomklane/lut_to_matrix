@@ -22,6 +22,9 @@
 // Small fixed-size matrix code reads best with indices.
 #![allow(clippy::needless_range_loop)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::shape::HUE_SHAPE_MID;
@@ -70,37 +73,43 @@ impl std::fmt::Display for Unproven {
     }
 }
 
+/// Where `shift` reads its coefficients at a state: the first of four levels, their weights,
+/// and the five terms. The shift is `amt · Σ weight[i] · term[t] · c[level + i][t]`.
+pub fn basis(r: [f32; 3], tsn: f32) -> (usize, [f32; 4], [f32; POLY_TERMS]) {
+    let x = (r[0] - r[2]) / POLY_RADIUS;
+    let y = (r[1] - (r[0] + r[2]) / 2.0) / POLY_RADIUS;
+    let q = 1.0 / (1.0 + x * x + y * y).sqrt();
+    let (x, y) = (x * q, y * q);
+    let z = 5.0 - 4.0 / (1.0 + (tsn.max(1e-10) / HUE_SHAPE_MID).powf(POLY_P));
+    let k = if z < 2.0 {
+        1
+    } else if z < 3.0 {
+        2
+    } else if z < 4.0 {
+        3
+    } else {
+        4
+    };
+    let t = z - k as f32;
+    let s = 1.0 - t;
+    let w = [
+        s * s * s / 6.0,
+        2.0 / 3.0 - t * t + t * t * t / 2.0,
+        2.0 / 3.0 - s * s + s * s * s / 2.0,
+        t * t * t / 6.0,
+    ];
+    (k - 1, w, [x, y, x * x, x * y, y * y])
+}
+
 impl HuePoly {
     /// The shift (Δu, Δv, Δlog2 tsn) at RGB ratios `r` and norm `tsn`. Mirrored operation
     /// for operation by `hue_poly` in the written DCTL.
     pub fn shift(&self, r: [f32; 3], tsn: f32, amt: f32) -> [f32; 3] {
-        let x = (r[0] - r[2]) / POLY_RADIUS;
-        let y = (r[1] - (r[0] + r[2]) / 2.0) / POLY_RADIUS;
-        let q = 1.0 / (1.0 + x * x + y * y).sqrt();
-        let (x, y) = (x * q, y * q);
-        let z = 5.0 - 4.0 / (1.0 + (tsn.max(1e-10) / HUE_SHAPE_MID).powf(POLY_P));
-        let k = if z < 2.0 {
-            1
-        } else if z < 3.0 {
-            2
-        } else if z < 4.0 {
-            3
-        } else {
-            4
-        };
-        let t = z - k as f32;
-        let s = 1.0 - t;
-        let w = [
-            s * s * s / 6.0,
-            2.0 / 3.0 - t * t + t * t * t / 2.0,
-            2.0 / 3.0 - s * s + s * s * s / 2.0,
-            t * t * t / 6.0,
-        ];
-        let m = [x, y, x * x, x * y, y * y];
+        let (k, w, m) = basis(r, tsn);
         let mut o = [0f32; 3];
         for (j, o) in o.iter_mut().enumerate() {
             for (i, w) in w.iter().enumerate() {
-                let c = &self.c[k - 1 + i];
+                let c = &self.c[k + i];
                 *o += w * (c[0][j] * m[0] + c[1][j] * m[1] + c[2][j] * m[2] + c[3][j] * m[3] + c[4][j] * m[4]);
             }
             *o *= amt;
@@ -129,15 +138,46 @@ impl HuePoly {
         if !self.is_finite() {
             return Err(Unproven::Undecided);
         }
-        let mut stack: Vec<(I, I, usize, I)> = (1..=4).map(|k| (I(-1.0, 1.0), I(-1.0, 1.0), k, I(0.0, 1.0))).collect();
+        // Four level ranges × 8 × 8 tiles, each proved on its own; the answer is the first
+        // tile's that fails, however the work was shared.
+        let tiles: Vec<(I, I, usize)> = (0..256)
+            .map(|i| {
+                let side = |j: usize| I(-1.0 + 0.25 * j as f64, -0.75 + 0.25 * j as f64);
+                (side(i % 8), side(i / 8 % 8), 1 + i / 64)
+            })
+            .collect();
+        let failed = AtomicUsize::new(usize::MAX);
+        let parts: Vec<(usize, Result<(), Unproven>)> = tiles
+            .par_iter()
+            .enumerate()
+            .map(|(i, &(x, y, k))| {
+                if failed.load(Ordering::Relaxed) < i {
+                    return (0, Ok(()));
+                }
+                let (n, r) = self.prove_box(x, y, k);
+                if r.is_err() {
+                    failed.fetch_min(i, Ordering::Relaxed);
+                }
+                (n, r)
+            })
+            .collect();
+        let boxes: usize = parts.iter().map(|p| p.0).sum();
+        parts.into_iter().find_map(|p| p.1.err()).map_or(Ok(()), Err)?;
+        if boxes > MAX_BOXES { Err(Unproven::Undecided) } else { Ok(()) }
+    }
+
+    /// [`HuePoly::prove`] for one box over the level range from `k`: the boxes looked at,
+    /// and the outcome.
+    fn prove_box(&self, x: I, y: I, k: usize) -> (usize, Result<(), Unproven>) {
+        let mut stack: Vec<(I, I, usize, I)> = vec![(x, y, k, I(0.0, 1.0))];
         let mut n = 0;
         while let Some((x, y, k, t)) = stack.pop() {
             if sq(x).0 + sq(y).0 > 1.0 {
                 continue;
             }
             n += 1;
-            if n > MAX_BOXES {
-                return Err(Unproven::Undecided);
+            if n > MAX_BOXES / 8 {
+                return (n, Err(Unproven::Undecided));
             }
             let (low, _) = self.bound(x, y, k, t);
             // A little above 0, for the rounding of this calculation itself.
@@ -148,7 +188,7 @@ impl HuePoly {
             if xm * xm + ym * ym <= 1.0 {
                 let v = self.bound(I(xm, xm), I(ym, ym), k, I(tm, tm)).0;
                 if v <= 0.0 {
-                    return Err(Unproven::Fold { at: [xm, ym, k as f64 + tm], volume: v });
+                    return (n, Err(Unproven::Fold { at: [xm, ym, k as f64 + tm], volume: v }));
                 }
             }
             let (wx, wy, wt) = (x.1 - x.0, y.1 - y.0, 0.6 * (t.1 - t.0));
@@ -163,7 +203,7 @@ impl HuePoly {
                 stack.push((x, y, k, I(tm, t.1)));
             }
         }
-        Ok(())
+        (n, Ok(()))
     }
 
     /// Bounds of the smallest determinant over amounts, on a box: X, Y, and z = k + t.

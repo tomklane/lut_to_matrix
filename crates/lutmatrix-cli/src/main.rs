@@ -75,7 +75,7 @@ struct SpaceOpts {
     /// ARRI LogC3 exposure index.
     #[arg(long)]
     ei: Option<u16>,
-    /// Override output gamut: rec709, p3_d65, p3_dci, rec2020.
+    /// Override output gamut: rec709, p3_d65, p3_d60, p3_dci, rec2020.
     #[arg(long)]
     gamut: Option<String>,
     /// Override output transfer: 2.2, 2.4, 2.6 or pq.
@@ -149,7 +149,7 @@ struct BatchArgs {
     /// da_vinci_wide_gamut, arri_wide_gamut3.
     #[arg(long)]
     cineon_gamut: Option<String>,
-    /// Override the prints' display gamut: rec709, p3_d65, p3_dci, rec2020.
+    /// Override the prints' display gamut: rec709, p3_d65, p3_d60, p3_dci, rec2020.
     #[arg(long)]
     gamut: Option<String>,
     /// Override the prints' display transfer: 2.2, 2.4, 2.6 or pq.
@@ -535,6 +535,9 @@ fn print_match(m: &OpenDrtMatch) {
         },
         None => "off",
     });
+    if let Some((lut, fit)) = &m.white {
+        println!("  {:<15} LUT {}, {:.1} nits; fitted {}, {:.1} nits", "White", lut.label(), lut.nits, fit.label(), fit.nits);
+    }
     if !m.gray_axis.is_empty() {
         let tint = if m.config.tone_tint.is_some() { "Tone Tint on" } else { "Tone Tint off" };
         println!("  {:<15} cast from D65 by exposure, Δu′v′: the LUT, then the fitted OpenDRT ({tint})", "Gray axis");
@@ -576,7 +579,8 @@ fn print_match(m: &OpenDrtMatch) {
     for n in &m.notes {
         println!("  {:<15} {n}", "Note");
     }
-    println!("  {:<15} {:.0} s", "Time", m.seconds);
+    let reused = if m.reused.is_empty() { String::new() } else { format!(" (kept from before: {})", m.reused.join(", ")) };
+    println!("  {:<15} {:.1} s{reused}", "Time", m.seconds);
 }
 
 fn short_cast(c: &str) -> &'static str {

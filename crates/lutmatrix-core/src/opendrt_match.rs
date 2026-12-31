@@ -30,11 +30,12 @@ use thiserror::Error;
 use crate::difference::{Metric, Scorer};
 use crate::hue_layers::{self, LayerFit};
 use crate::hue_spline::{self, SplineFit};
-use crate::gray_axis::{GrayAxis, GrayPoint, VISIBLE_DUV};
+use crate::gray_axis::{GrayAxis, GrayPoint, WhiteReading, VISIBLE_DUV};
 use crate::lut::{Interpolation, Transform};
 use crate::math::{whites, Mat3, Vec3};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::curves::{di_decode, di_encode};
+use crate::work::{parallel_map, remember, render, with_threads, Key};
 use crate::spaces::{davinci, CameraSpaceId, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
 
 #[derive(Debug, Error)]
@@ -167,31 +168,57 @@ pub fn fold_grid(ring_space: &InputSpace, output: &OutputSpace, hues: usize, sat
     out
 }
 
+/// Step of [`fold_measure`] in DI code (≈ 1/18 stop): local, and large enough that f32
+/// rounding stays well below the differences.
+const FOLD_STEP: f32 = 4e-3;
+
 /// Normalised Jacobian determinant of OpenDRT at input `p` (DI): det(J) / (‖J‖²_F/3)^{3/2},
 /// 1 for a uniform scale, ≤ 0 where neighbouring colours fold over (swap order). Central
-/// differences. None where a channel is within 0.2 % of a clip limit (flat there by design,
-/// and f32 rounding decides the sign of a near-zero determinant) or not finite.
+/// differences, taken without OpenDRT's final clamp: with it, a step that reaches the clip
+/// limit bends the slopes of colours just inside it, and folds are seen where there are none.
+/// None where a channel is within 0.2 % of a clip limit (flat there by design, and f32
+/// rounding decides the sign of a near-zero determinant) or not finite.
 pub fn fold_measure(drt: &OpenDrt, p: [f32; 3]) -> Option<f64> {
-    let o = drt.apply(p);
-    if o.iter().any(|v| !v.is_finite() || *v <= 0.002 || *v >= 0.998) {
-        return None;
+    fold_measures(drt, &[p])[0]
+}
+
+/// `c` without the final clamp to 0–1.
+pub(crate) fn open_ended(c: &Config) -> Config {
+    Config { clamp: false, ..*c }
+}
+
+/// [`fold_measure`] at many inputs.
+fn fold_measures(drt: &OpenDrt, pts: &[[f32; 3]]) -> Vec<Option<f64>> {
+    let mut out = vec![None; pts.len()];
+    let drt = &OpenDrt::new(&open_ended(drt.config()));
+    let open: Vec<usize> = drt
+        .apply_all(pts)
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !o.iter().any(|v| !v.is_finite() || *v <= 0.002 || *v >= 0.998))
+        .map(|(i, _)| i)
+        .collect();
+    let around: Vec<[f32; 3]> = open
+        .iter()
+        .flat_map(|&i| {
+            (0..6).map(move |k| {
+                let mut q = pts[i];
+                q[k / 2] += if k % 2 == 0 { FOLD_STEP } else { -FOLD_STEP };
+                q
+            })
+        })
+        .collect();
+    for (&i, o) in open.iter().zip(drt.apply_all(&around).chunks(6)) {
+        // Rows of the transposed Jacobian (one per input channel); the determinant and the
+        // Frobenius norm are the same.
+        let j: [[f64; 3]; 3] =
+            std::array::from_fn(|k| std::array::from_fn(|c| ((o[2 * k][c] - o[2 * k + 1][c]) / (2.0 * FOLD_STEP)) as f64));
+        let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
+            + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
+        let f2: f64 = j.iter().flatten().map(|v| v * v).sum();
+        out[i] = (f2 > 0.0 && det.is_finite()).then(|| det / (f2 / 3.0).powf(1.5));
     }
-    // 4e-3 in DI code (≈ 1/18 stop): local, and large enough that f32 rounding stays
-    // well below the differences.
-    let h = 4e-3f32;
-    // Rows of the transposed Jacobian (one per input channel); the determinant and the
-    // Frobenius norm are the same.
-    let j: [[f64; 3]; 3] = std::array::from_fn(|k| {
-        let (mut q, mut r) = (p, p);
-        q[k] += h;
-        r[k] -= h;
-        let (a, b) = (drt.apply(q), drt.apply(r));
-        std::array::from_fn(|c| ((a[c] - b[c]) / (2.0 * h)) as f64)
-    });
-    let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
-        + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
-    let f2: f64 = j.iter().flatten().map(|v| v * v).sum();
-    (f2 > 0.0 && det.is_finite()).then(|| det / (f2 / 3.0).powf(1.5))
+    out
 }
 
 /// The fold scan grid (safety check and fold guard): 180 hues × 50 chroma steps to the
@@ -208,11 +235,23 @@ fn fold_scan_grid(ring_space: &InputSpace, output: &OutputSpace) -> Vec<[f32; 3]
     )
 }
 
-/// Indices of `grid` whose normalised determinant is below `margin`.
-pub(crate) fn fold_scan(cfg: &Config, grid: &[[f32; 3]], margin: f64, threads: usize) -> Vec<usize> {
-    let d = OpenDrt::new(cfg);
-    let flags = parallel_map(&(0..grid.len()).collect::<Vec<_>>(), threads, |&i| fold_measure(&d, grid[i]).is_some_and(|v| v < margin));
-    flags.iter().enumerate().filter(|(_, f)| **f).map(|(i, _)| i).collect()
+/// Indices of `grid` whose normalised determinant is below `margin` (at most
+/// [`FOLD_MARGIN`]). The grid is rendered once per configuration: asking again, or for
+/// another margin, reads the first answer.
+pub(crate) fn fold_scan(cfg: &Config, grid: &[[f32; 3]], margin: f64) -> Vec<usize> {
+    debug_assert!(margin <= FOLD_MARGIN);
+    let some = grid.iter().step_by(97).flatten().map(|v| *v as f64);
+    let key = Key::new("folds").of(cfg).numbers(some.chain([grid.len() as f64]));
+    let (low, _) = remember(key, || {
+        let d = OpenDrt::new(cfg);
+        let blocks: Vec<(usize, &[[f32; 3]])> = grid.chunks(512).enumerate().map(|(k, b)| (512 * k, b)).collect();
+        let found = parallel_map(&blocks, |(first, b)| {
+            let v = fold_measures(&d, b);
+            v.iter().enumerate().filter_map(|(i, v)| v.filter(|v| *v < FOLD_MARGIN).map(|v| (first + i, v))).collect::<Vec<_>>()
+        });
+        found.concat()
+    });
+    low.into_iter().filter(|(_, v)| *v < margin).map(|(i, _)| i).collect()
 }
 
 /// The fold guard pushes the determinant at least this far above 0.
@@ -272,12 +311,19 @@ pub struct OpenDrtMatch {
     /// The fitted OpenDRT's gray axis at the same exposures (Tone Tint included).
     #[serde(default)]
     pub gray_axis_fitted: Vec<GrayPoint>,
+    /// The colour of the brightest scene gray through the LUT, and through the fitted
+    /// OpenDRT (D67); absent in older reports.
+    #[serde(default)]
+    pub white: Option<(WhiteReading, WhiteReading)>,
     pub safety: Safety,
     /// The fit's noise against the LUT's (D53); absent in older reports.
     #[serde(default)]
     pub noise: Option<NoiseReport>,
     pub notes: Vec<String>,
     pub seconds: f64,
+    /// Stages taken from an earlier match of this LUT (D65); none in older reports.
+    #[serde(default)]
+    pub reused: Vec<String>,
 }
 
 /// How noisy the fitted OpenDRT renders camera noise compared with the LUT (D53): the
@@ -378,16 +424,21 @@ pub(crate) fn camera_noise(x: f64) -> f64 {
     0.002 * 0.18 * (x.max(0.0) / 0.18).sqrt() + 0.0004
 }
 
-/// The (brightness, colour) noise a transform `f` (camera-linear → CIELAB) gives camera
-/// noise at `cam`: central differences of ± one sigma per channel, summed in quadrature.
-pub(crate) fn noise_response(f: &dyn Fn(&Vec3) -> Vec3, cam: &Vec3) -> (f64, f64) {
+/// Camera noise at `cam`: ± one sigma per channel (+r, −r, +g, −g, +b, −b).
+pub(crate) fn noise_six(cam: &Vec3) -> [Vec3; 6] {
+    std::array::from_fn(|k| {
+        let mut p = *cam;
+        p[k / 2] += camera_noise(cam[k / 2]) * if k % 2 == 0 { 1.0 } else { -1.0 };
+        p
+    })
+}
+
+/// The (brightness, colour) noise in CIELAB at the six points of [`noise_six`]: central
+/// differences, summed in quadrature.
+pub(crate) fn noise_of(lab: &[Vec3]) -> (f64, f64) {
     let (mut vl, mut vc) = (0.0, 0.0);
-    for (k, x) in [cam.x, cam.y, cam.z].into_iter().enumerate() {
-        let s = camera_noise(x);
-        let (mut p, mut m) = (*cam, *cam);
-        p[k] += s;
-        m[k] -= s;
-        let d = (f(&p) - f(&m)) * 0.5;
+    for p in lab.chunks(2) {
+        let d = (p[0] - p[1]) * 0.5;
         vl += d.x * d.x;
         vc += d.y * d.y + d.z * d.z;
     }
@@ -424,7 +475,6 @@ const NOISE_WEIGHT: f64 = 20.0;
 const NOISE_MARGIN: f64 = 1.05;
 
 struct Sample {
-    di: [f32; 3],
     target: Vec3,
     weight: f64,
     gray: bool,
@@ -433,9 +483,12 @@ struct Sample {
 /// The fitting problem: samples plus how to score an OpenDRT config on them.
 struct Problem {
     samples: Vec<Sample>,
+    /// The samples as OpenDRT's input.
+    di: Vec<[f32; 3]>,
+    /// The targets as the scorer compares them ([`Scorer::prepare`]).
+    prepared: Vec<Vec3>,
     output: OutputSpace,
     scorer: Scorer,
-    threads: usize,
 }
 
 /// OpenDRT display settings for a LUT output space.
@@ -443,6 +496,7 @@ pub(crate) fn drt_display(output: &OutputSpace) -> Result<(DrtGamut, Eotf, f32),
     let gamut = match output.gamut {
         DisplayGamut::Rec709 => DrtGamut::Rec709,
         DisplayGamut::P3D65 => DrtGamut::P3D65,
+        DisplayGamut::P3D60 => DrtGamut::P3D60,
         DisplayGamut::P3Dci => DrtGamut::P3Dci,
         DisplayGamut::Rec2020 => DrtGamut::Rec2020P3Limited,
     };
@@ -462,15 +516,21 @@ pub(crate) fn to_di(xyz: &Vec3) -> [f32; 3] {
     [di_encode(dwg.x) as f32, di_encode(dwg.y) as f32, di_encode(dwg.z) as f32]
 }
 
-pub(crate) fn threads(n: usize) -> usize {
-    if n > 0 {
-        n
-    } else {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
-    }
-}
-
 impl Problem {
+    fn new(samples: Vec<([f32; 3], Sample)>, output: OutputSpace, scorer: Scorer) -> Problem {
+        let (di, samples): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
+        let prepared = samples.iter().map(|s| scorer.prepare(&s.target)).collect();
+        Problem { samples, di, prepared, output, scorer }
+    }
+
+    /// Everything a fit to these samples depends on.
+    fn key(&self, step: &str) -> Key {
+        let v = self.samples.iter().zip(&self.di).flat_map(|(s, d)| {
+            [d[0] as f64, d[1] as f64, d[2] as f64, s.target.x, s.target.y, s.target.z, s.weight]
+        });
+        Key::new(step).of(&(self.output, self.scorer)).numbers(v)
+    }
+
     fn display_xyz(&self, code: [f32; 3]) -> Vec3 {
         let c = Vec3::new(code[0] as f64, code[1] as f64, code[2] as f64);
         self.output.rgb_to_xyz() * self.output.decode(&c)
@@ -479,10 +539,13 @@ impl Problem {
     /// Per-sample error of `cfg`.
     fn errors(&self, cfg: &Config) -> Vec<f64> {
         let drt = OpenDrt::new(cfg);
-        self.samples
+        let to_xyz = self.output.rgb_to_xyz();
+        drt.apply_all(&self.di)
             .iter()
-            .map(|s| {
-                let d = self.scorer.delta(&self.display_xyz(drt.apply(s.di)), &s.target);
+            .zip(&self.prepared)
+            .map(|(o, t)| {
+                let xyz = to_xyz * self.output.decode(&Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64));
+                let d = self.scorer.delta_prepared(&self.scorer.prepare(&xyz), t);
                 if d.is_finite() {
                     d
                 } else {
@@ -703,15 +766,42 @@ impl Vars {
     }
 }
 
+/// The damped step of the unknowns `free` inside the box [0, 1]: what would leave it stops at
+/// its limit, and the rest is solved again with that taken into account. None if the damping
+/// is too small to solve. `damp`: the factor, and what it is added to the diagonal with.
+pub(crate) fn boxed_step(h: &DMatrix<f64>, g: &DVector<f64>, damp: (f64, f64), u: &[f64], free: &[usize]) -> Option<Vec<f64>> {
+    let mut step = vec![0.0; u.len()];
+    let mut open = free.to_vec();
+    let mut held: Vec<usize> = Vec::new();
+    while !open.is_empty() {
+        let a = DMatrix::from_fn(open.len(), open.len(), |x, y| {
+            h[(open[x], open[y])] + if x == y { damp.0 * (h[(open[x], open[x])] + damp.1) } else { 0.0 }
+        });
+        let b = DVector::from_iterator(open.len(), open.iter().map(|&k| -g[k] - held.iter().map(|&i| h[(k, i)] * step[i]).sum::<f64>()));
+        let s = a.cholesky()?.solve(&b);
+        let out = |k: usize, s: f64| u[k] + s < 0.0 || u[k] + s > 1.0;
+        let stop: Vec<usize> = (0..open.len()).filter(|&x| out(open[x], s[x])).collect();
+        for (x, &k) in open.iter().enumerate() {
+            step[k] = s[x].clamp(-u[k], 1.0 - u[k]);
+        }
+        if stop.is_empty() {
+            break;
+        }
+        held.extend(stop.iter().map(|&x| open[x]));
+        open.retain(|k| !held.contains(k));
+    }
+    Some(step)
+}
+
 /// Bounded Levenberg–Marquardt on u ∈ [0,1]ⁿ: forward-difference Jacobian (columns in
-/// parallel), variables pinned at a bound by the gradient left out of the step, steps
-/// projected onto the box.
-pub(crate) fn bounded_lm(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), max_iter: usize, threads: usize) -> Vec<f64> {
-    bounded_lm_h(u0, resid, max_iter, threads, 2e-3)
+/// parallel), variables pinned at a bound by the gradient left out of the step, the
+/// others solved inside the box ([`boxed_step`]).
+pub(crate) fn bounded_lm(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), max_iter: usize) -> Vec<f64> {
+    bounded_lm_h(u0, resid, max_iter, 2e-3)
 }
 
 /// [`bounded_lm`] with Jacobian step `step` (in [0, 1] units).
-pub(crate) fn bounded_lm_h(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), max_iter: usize, threads: usize, step: f64) -> Vec<f64> {
+pub(crate) fn bounded_lm_h(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + Sync), max_iter: usize, step: f64) -> Vec<f64> {
     let n = u0.len();
     let mut u = u0;
     let mut r = resid(&u);
@@ -720,22 +810,11 @@ pub(crate) fn bounded_lm_h(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + S
     let mut lambda = 1e-2;
     for _ in 0..max_iter {
         let m = r.len();
-        let mut cols: Vec<Vec<f64>> = vec![Vec::new(); n];
-        std::thread::scope(|sc| {
-            let chunk = n.div_ceil(threads.max(1));
-            for (ci, out) in cols.chunks_mut(chunk).enumerate() {
-                let (u, r) = (&u, &r);
-                sc.spawn(move || {
-                    for (j, col) in out.iter_mut().enumerate() {
-                        let k = ci * chunk + j;
-                        let h = if u[k] + step > 1.0 { -step } else { step };
-                        let mut up = u.clone();
-                        up[k] += h;
-                        let rp = resid(&up);
-                        *col = rp.iter().zip(r).map(|(a, b)| (a - b) / h).collect();
-                    }
-                });
-            }
+        let cols: Vec<Vec<f64>> = parallel_map(&(0..n).collect::<Vec<_>>(), |&k| {
+            let h = if u[k] + step > 1.0 { -step } else { step };
+            let mut up = u.clone();
+            up[k] += h;
+            resid(&up).iter().zip(&r).map(|(a, b)| (a - b) / h).collect()
         });
         let j = DMatrix::from_fn(m, n, |i, k| cols[k][i]);
         let rv = DVector::from_column_slice(&r);
@@ -747,20 +826,11 @@ pub(crate) fn bounded_lm_h(u0: Vec<f64>, resid: &(dyn Fn(&[f64]) -> Vec<f64> + S
         }
         let mut improved = false;
         for _ in 0..12 {
-            let nf = free.len();
-            let mut a = DMatrix::from_fn(nf, nf, |p, q| jtj[(free[p], free[q])]);
-            for d in 0..nf {
-                a[(d, d)] += lambda * jtj[(free[d], free[d])].max(1e-9);
-            }
-            let b = DVector::from_fn(nf, |p, _| -g[free[p]]);
-            let Some(step) = a.lu().solve(&b) else {
+            let Some(step) = boxed_step(&jtj, &g, (lambda, 1e-9), &u, &free) else {
                 lambda *= 10.0;
                 continue;
             };
-            let mut un = u.clone();
-            for (p, &k) in free.iter().enumerate() {
-                un[k] = (u[k] + step[p]).clamp(0.0, 1.0);
-            }
+            let un: Vec<f64> = u.iter().zip(&step).map(|(u, s)| (u + s).clamp(0.0, 1.0)).collect();
             let rn = resid(&un);
             let cn = cost(&rn);
             if cn < c {
@@ -790,7 +860,9 @@ fn preset_config(base: &Config, look: usize, tonescale: usize, cwp: usize, grey:
     let mut cfg = *base;
     cfg.look = p.look;
     cfg.look.cwp = cwp as f32;
-    cfg.look.cwp_lm = 0.25;
+    // On a P3-D60 display OpenDRT lets grays below the Creative White Range fall back to the
+    // display's own D60; with the range off they keep the preset's white at every level.
+    cfg.look.cwp_lm = if base.display_gamut == DrtGamut::P3D60 { 0.0 } else { 0.25 };
     cfg.grey_nits = grey;
     cfg
 }
@@ -801,7 +873,21 @@ fn describe(look: usize, tonescale: usize, cwp: usize) -> String {
 }
 
 /// Fit OpenDRT to `lut` (camera `input` → display `output`).
+///
+/// Each stage of the fit is remembered while the app is open, by everything it depends on:
+/// matching the same LUT again with other settings only redoes the stages those settings
+/// touch (D65).
 pub fn match_opendrt(
+    lut: &dyn Transform,
+    lut_name: Option<String>,
+    input: InputSpace,
+    output: OutputSpace,
+    settings: &MatchSettings,
+) -> Result<OpenDrtMatch, MatchError> {
+    with_threads(settings.threads, || match_on_pool(lut, lut_name, input, output, settings))
+}
+
+fn match_on_pool(
     lut: &dyn Transform,
     lut_name: Option<String>,
     input: InputSpace,
@@ -810,7 +896,6 @@ pub fn match_opendrt(
 ) -> Result<OpenDrtMatch, MatchError> {
     let t0 = Instant::now();
     let (dgamut, eotf, peak) = drt_display(&output)?;
-    let nthreads = threads(settings.threads);
     let base = Config { display_gamut: dgamut, eotf, peak_nits: peak, surround: 0, clamp: true, ..Config::default() };
 
     // Samples inside the camera gamut and the LUT's input domain.
@@ -834,18 +919,13 @@ pub fn match_opendrt(
         cfg
     };
     let samples_total = colours.len();
-    let make_samples = |colours: Vec<(Vec3, f64, bool)>| -> Vec<Sample> {
+    let make_samples = |colours: Vec<(Vec3, f64, bool)>| -> Vec<([f32; 3], Sample)> {
         colours
             .into_iter()
             .filter_map(|(x, w, gray)| {
                 let cam = to_cam * x;
                 let lut_in = input.encode(&cam);
-                (cam.min() >= -1e-9 && lut.in_domain_rgb(&lut_in)).then(|| Sample {
-                    di: to_di(&x),
-                    target: target(&lut_in),
-                    weight: w,
-                    gray,
-                })
+                (cam.min() >= -1e-9 && lut.in_domain_rgb(&lut_in)).then(|| (to_di(&x), Sample { target: target(&lut_in), weight: w, gray }))
             })
             .collect()
     };
@@ -884,33 +964,38 @@ pub fn match_opendrt(
         });
     }
 
-    let prob = Problem { samples, output, scorer, threads: nthreads };
+    let prob = Problem::new(samples, output, scorer);
+    let mut reused: Vec<String> = Vec::new();
     let fold_grid_pts = fold_scan_grid(&ring_space, &output);
 
     // 1. Preset search.
     let whites = if tint_on { vec![2] } else { settings.creative_whites.clone() };
-    let mut grid = Vec::new();
-    for look in 0..LOOK_PRESET_LABELS.len() {
-        for tone in 0..TONESCALE_PRESET_LABELS.len() {
-            for &cwp in &whites {
-                grid.push((look, tone, cwp));
+    let plain_key = prob.key("look values").of(&(input, &whites, settings.starts, tint_on, grey0)).numbers(grays.iter().flat_map(|(s, x)| [*s, x.x, x.y, x.z]));
+    let (starts, _) = remember(plain_key.clone().of(&"starts"), || {
+        let mut grid = Vec::new();
+        for look in 0..LOOK_PRESET_LABELS.len() {
+            for tone in 0..TONESCALE_PRESET_LABELS.len() {
+                for &cwp in &whites {
+                    grid.push((look, tone, cwp));
+                }
             }
         }
-    }
-    let scored = parallel_map(&grid, prob.threads, |&(l, t, c)| prob.weighted(&tinted(preset_config(&base, l, t, c, grey0))));
-    let mut ranked: Vec<(f64, PresetId)> = scored.into_iter().zip(grid).collect();
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut starts: Vec<(f64, PresetId)> = Vec::new();
-    for c in &ranked {
-        if !starts.iter().any(|s| s.1 .0 == c.1 .0 && s.1 .1 == c.1 .1) {
-            starts.push(*c);
+        let scored = parallel_map(&grid, |&(l, t, c)| prob.weighted(&tinted(preset_config(&base, l, t, c, grey0))));
+        let mut ranked: Vec<(f64, PresetId)> = scored.into_iter().zip(grid).collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut starts: Vec<(f64, PresetId)> = Vec::new();
+        for c in &ranked {
+            if !starts.iter().any(|s| s.1 .0 == c.1 .0 && s.1 .1 == c.1 .1) {
+                starts.push(*c);
+            }
+            if starts.len() == settings.starts.max(1) {
+                break;
+            }
         }
-        if starts.len() == settings.starts.max(1) {
-            break;
-        }
-    }
+        starts
+    });
 
-    let fit = |freeze: &[String]| -> (Config, (f64, PresetId)) {
+    let plain_fit = |freeze: &[String]| -> (Config, (f64, PresetId)) {
         let vars = Vars::new(freeze);
         let mut best: Option<(f64, Config, (f64, PresetId))> = None;
         for st in &starts {
@@ -935,7 +1020,7 @@ pub fn match_opendrt(
                 }
                 r
             };
-            let u = bounded_lm(u0.clone(), &resid, settings.max_iterations, prob.threads);
+            let u = bounded_lm(u0.clone(), &resid, settings.max_iterations);
             let cfg = tinted(vars.apply(&cfg0, &u));
             let s = prob.weighted(&cfg);
             if best.as_ref().is_none_or(|b| s < b.0) {
@@ -945,6 +1030,14 @@ pub fn match_opendrt(
         let b = best.expect("at least one start");
         (b.1, b.2)
     };
+    let solver = (settings.regularization, settings.max_iterations);
+    let fit = |freeze: &[String], reused: &mut Vec<String>| {
+        let (r, again) = remember(plain_key.clone().of(&(freeze, solver)), || plain_fit(freeze));
+        if again {
+            reused.push("look values".into());
+        }
+        r
+    };
 
     // Noise (D53): the LUT's response to camera noise on low-chroma colours (where Hue
     // Shaping's fade towards neutral can turn hue and chroma jitter into brightness and
@@ -952,9 +1045,18 @@ pub fn match_opendrt(
     let cam_to_xyz = input.rgb_to_xyz_d65();
     let lab = |xyz: &Vec3| crate::difference::xyz_to_lab(xyz, &scorer.lab_white);
     let lut_lab = |c: &Vec3| lab(&target(&input.encode(c)));
-    let drt_lab = |d: &OpenDrt, c: &Vec3| {
-        let o = d.apply(to_di(&(cam_to_xyz * *c)));
-        lab(&(disp * output.decode(&Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64))))
+    let code_lab = |o: &[f32; 3]| lab(&(disp * output.decode(&Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64))));
+    // OpenDRT's input for the camera noise around each colour, six points apiece; the LUT's
+    // noise there; and a candidate's.
+    let six_di = |pts: &[Vec3]| -> Vec<[f32; 3]> { pts.iter().flat_map(noise_six).map(|c| to_di(&(cam_to_xyz * c))).collect() };
+    let lut_noise = |pts: &[Vec3]| -> Vec<(f64, f64)> { parallel_map(pts, |c| noise_of(&noise_six(c).map(|p| lut_lab(&p)))) };
+    let drt_noise = |d: &OpenDrt, six: &[[f32; 3]]| -> Vec<(f64, f64)> {
+        let blocks: Vec<&[[f32; 3]]> = six.chunks(6 * 64).collect();
+        parallel_map(&blocks, |b| {
+            let v: Vec<Vec3> = d.apply_all(b).iter().map(code_lab).collect();
+            v.chunks(6).map(noise_of).collect::<Vec<_>>()
+        })
+        .concat()
     };
     let in_lut = |c: &Vec3| lut.in_domain_rgb(&input.encode(c));
     let noise_on = settings.hue_shape && settings.hue_shape_noise > 0.0;
@@ -963,20 +1065,20 @@ pub fn match_opendrt(
             .into_iter()
             .filter(|c| in_lut(c))
             .collect();
-        let refs = pts.iter().map(|c| noise_response(&lut_lab, c)).collect();
+        let refs = lut_noise(&pts);
         (pts, refs)
     } else {
         (Vec::new(), Vec::new())
     };
     let noise_w = NOISE_WEIGHT * settings.hue_shape_noise;
+    let noise_di = six_di(&noise_pts);
     // Residuals: brightness noise above the margin, and colour noise at half weight.
     let noise_resid = |c: &Config, r: &mut Vec<f64>| {
         if c.hue_shape.is_none() || noise_pts.is_empty() {
             return;
         }
         let d = OpenDrt::new(c);
-        for (p, (rl, rc)) in noise_pts.iter().zip(&noise_ref) {
-            let (l, ch) = noise_response(&|x| drt_lab(&d, x), p);
+        for ((l, ch), (rl, rc)) in drt_noise(&d, &noise_di).into_iter().zip(&noise_ref) {
             r.push(noise_w * (l / rl.max(1e-9) - NOISE_MARGIN).max(0.0));
             r.push(0.5 * noise_w * (ch / rc.max(1e-9) - NOISE_MARGIN).max(0.0));
         }
@@ -986,9 +1088,8 @@ pub fn match_opendrt(
     // the denser set. Starts at no shaping, so it can only improve on the plain fit there.
     let dense = settings
         .hue_shape
-        .then(|| Problem { samples: make_samples(dense_colours(&ring_space, &output)), output, scorer, threads: nthreads });
-    let shape_fit = |cfg0: Config, freeze: &[String]| -> Config {
-        let Some(dp) = dense.as_ref() else { return cfg0 };
+        .then(|| Problem::new(make_samples(dense_colours(&ring_space, &output)), output, scorer));
+    let fit_shape = |cfg0: Config, freeze: &[String], dp: &Problem| -> Config {
         let mut c0 = cfg0;
         c0.hue_shape = Some(HueShape::default());
         let vars = Vars::new(freeze).with_hue_shape();
@@ -1004,8 +1105,23 @@ pub fn match_opendrt(
             noise_resid(&c, &mut r);
             r
         };
-        let u = bounded_lm(u0.clone(), &resid, settings.max_iterations, dp.threads);
+        let u = bounded_lm(u0.clone(), &resid, settings.max_iterations);
         tinted(vars.apply(&c0, &u))
+    };
+    // The samples, grays and noise limit of the stages from here on.
+    let shape_key = dense.as_ref().map(|d| {
+        d.key("Hue Shaping")
+            .of(&(input, solver, tint_on, noise_w))
+            .numbers(grays.iter().flat_map(|(s, x)| [*s, x.x, x.y, x.z]))
+            .numbers(noise_pts.iter().zip(&noise_ref).flat_map(|(p, r)| [p.x, p.y, p.z, r.0, r.1]))
+    });
+    let shape_fit = |cfg0: Config, freeze: &[String], reused: &mut Vec<String>| -> Config {
+        let (Some(dp), Some(key)) = (&dense, &shape_key) else { return cfg0 };
+        let (c, again) = remember(key.clone().of(&(cfg0, freeze)), || fit_shape(cfg0, freeze, dp));
+        if again {
+            reused.push("Hue Shaping".into());
+        }
+        c
     };
 
     // Noise cap (D55): the noise report's grid, the LUT's response on it, and the scan for
@@ -1015,29 +1131,19 @@ pub fn match_opendrt(
         .into_iter()
         .filter(|c| in_lut(c))
         .collect();
-    let grid_ref: Vec<(f64, f64)> = grid_pts.iter().map(|c| noise_response(&lut_lab, c)).collect();
-    // (brightness, colour) ratio of the fit's noise to the LUT's at grid point i (NaN where
-    // the LUT's is ~0).
-    let grid_ratio = |d: &OpenDrt, i: usize| -> (f64, f64) {
-        let (l, ch) = noise_response(&|x| drt_lab(d, x), &grid_pts[i]);
-        let (rl, rc) = grid_ref[i];
+    let grid_ref = lut_noise(&grid_pts);
+    let grid_di = six_di(&grid_pts);
+    // (brightness, colour) ratio of the fit's noise to the LUT's at the grid points `at` (NaN
+    // where the LUT's is ~0).
+    let ratio = |(l, ch): (f64, f64), (rl, rc): (f64, f64)| -> (f64, f64) {
         (if rl > 1e-6 { l / rl } else { f64::NAN }, if rc > 1e-6 { ch / rc } else { f64::NAN })
     };
+    let grid_ratios = |d: &OpenDrt| -> Vec<(f64, f64)> { drt_noise(d, &grid_di).into_iter().zip(&grid_ref).map(|(n, r)| ratio(n, *r)).collect() };
     // Grid points with brightness ratio above `limit`, and the largest ratio.
     let cap_scan = |c: &Config, limit: f64| -> (Vec<usize>, f64) {
-        let d = OpenDrt::new(c);
-        let mut over = Vec::new();
-        let mut worst = 0.0f64;
-        for i in 0..grid_pts.len() {
-            let r = grid_ratio(&d, i).0;
-            if r.is_finite() {
-                worst = worst.max(r);
-                if r > limit {
-                    over.push(i);
-                }
-            }
-        }
-        (over, worst)
+        let r = grid_ratios(&OpenDrt::new(c));
+        let over = (0..r.len()).filter(|&i| r[i].0 > limit).collect();
+        (over, r.iter().map(|r| r.0).filter(|v| v.is_finite()).fold(0.0, f64::max))
     };
 
     // Fold guard (D51): when the fold scan finds a fold, every point below the margin,
@@ -1045,10 +1151,7 @@ pub fn match_opendrt(
     // with the penalty; repeat until the scan is clean.
     // With a noise cap (D55) the same loop holds brightness noise under the cap: grid points
     // above it (less a margin) join a second penalty set.
-    let fold_fix = |cfg0: Config, freeze: &[String]| -> Config {
-        if !settings.fold_guard && cap.is_none() {
-            return cfg0;
-        }
+    let guard = |cfg0: Config, freeze: &[String]| -> Config {
         let (p, vars) = match (&dense, cfg0.hue_shape) {
             (Some(dp), Some(_)) => (dp, Vars::new(freeze).with_hue_shape()),
             _ => (&prob, Vars::new(freeze)),
@@ -1059,28 +1162,31 @@ pub fn match_opendrt(
         let mut cfg = cfg0;
         let per_exposure = FOLD_HUES * FOLD_SATS;
         // Folds counted only with the fold guard on; noise excess only with a cap.
-        let count_folds = |c: &Config| if settings.fold_guard { fold_scan(c, &fold_grid_pts, 0.0, p.threads).len() } else { 0 };
+        let count_folds = |c: &Config| if settings.fold_guard { fold_scan(c, &fold_grid_pts, 0.0).len() } else { 0 };
         let excess = |c: &Config| cap.map_or(0.0, |t| (cap_scan(c, t).1 - t).max(0.0));
         // One refit from `c0` with penalties at the fold points `set` and noise points `nset`.
         type Points = std::collections::BTreeSet<usize>;
         let refit = |c0: Config, set: &Points, nset: &Points, weight: f64, nweight: f64, step: f64| -> Config {
             let pts: Vec<[f32; 3]> = set.iter().map(|&i| fold_grid_pts[i]).collect();
-            let npts: Vec<usize> = nset.iter().copied().collect();
+            let nref: Vec<(f64, f64)> = nset.iter().map(|&i| grid_ref[i]).collect();
+            let ndi: Vec<[f32; 3]> = nset.iter().flat_map(|&i| grid_di[6 * i..6 * i + 6].iter().copied()).collect();
             let resid = |u: &[f64]| -> Vec<f64> {
                 let c = tinted(vars.apply(&c0, u));
                 let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
                 noise_resid(&c, &mut r);
                 let d = OpenDrt::new(&c);
-                r.extend(pts.iter().map(|q| fold_measure(&d, *q).map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
+                let blocks: Vec<&[[f32; 3]]> = pts.chunks(256).collect();
+                let folds = parallel_map(&blocks, |b| fold_measures(&d, b)).concat();
+                r.extend(folds.iter().map(|v| v.map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
                 if let Some(t) = cap {
-                    r.extend(npts.iter().map(|&i| {
-                        let b = grid_ratio(&d, i).0;
+                    r.extend(drt_noise(&d, &ndi).into_iter().zip(&nref).map(|(n, rf)| {
+                        let b = ratio(n, *rf).0;
                         if b.is_finite() { nweight * (b - (t - NOISE_CAP_MARGIN)).max(0.0) } else { 0.0 }
                     }));
                 }
                 r
             };
-            let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), p.threads, step);
+            let u = bounded_lm_h(vars.to_unit(&c0), &resid, settings.max_iterations.min(60), step);
             tinted(vars.apply(&c0, &u))
         };
         // The result with the fewest folds (then the least noise above the cap, then the
@@ -1105,7 +1211,7 @@ pub fn match_opendrt(
             }
             let weight = FOLD_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
             let nweight = NOISE_CAP_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
-            let bad = if folds > 0 { fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN, p.threads) } else { Vec::new() };
+            let bad = if folds > 0 { fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN) } else { Vec::new() };
             for i in bad {
                 let (e, rest) = (i / per_exposure, i % per_exposure);
                 let (h, s) = ((rest / FOLD_SATS) as i64, (rest % FOLD_SATS) as i64);
@@ -1141,19 +1247,38 @@ pub fn match_opendrt(
         }
     };
 
+    let fold_fix = |cfg0: Config, freeze: &[String], reused: &mut Vec<String>| -> Config {
+        if !settings.fold_guard && cap.is_none() {
+            return cfg0;
+        }
+        let k = match (&shape_key, cfg0.hue_shape) {
+            (Some(k), Some(_)) => k.clone().of(&"guard"),
+            _ => plain_key.clone().of(&("guard", solver)),
+        };
+        let key = k
+            .of(&(cfg0, freeze, settings.fold_guard, cap, ring_space))
+            .numbers(grid_ref.iter().filter(|_| cap.is_some()).flat_map(|r| [r.0, r.1]));
+        let (c, again) = remember(key, || guard(cfg0, freeze));
+        if again {
+            reused.push("fold guard".into());
+        }
+        c
+    };
+
     // Shaping and fold guard after the plain fit. Should the shaped fit keep a fold the guard
     // couldn't remove, the guarded plain fit is used when it has fewer.
-    let finish = |plain: Config, freeze: &[String], notes: &mut Vec<String>| -> Config {
-        let cfg = fold_fix(shape_fit(plain, freeze), freeze);
+    let finish = |plain: Config, freeze: &[String], notes: &mut Vec<String>, reused: &mut Vec<String>| -> Config {
+        let cfg = shape_fit(plain, freeze, reused);
+        let cfg = fold_fix(cfg, freeze, reused);
         if cfg.hue_shape.is_none() || !settings.fold_guard {
             return cfg;
         }
-        let n = fold_scan(&cfg, &fold_grid_pts, 0.0, nthreads).len();
+        let n = fold_scan(&cfg, &fold_grid_pts, 0.0).len();
         if n == 0 {
             return cfg;
         }
-        let alt = fold_fix(plain, freeze);
-        if fold_scan(&alt, &fold_grid_pts, 0.0, nthreads).len() < n {
+        let alt = fold_fix(plain, freeze, reused);
+        if fold_scan(&alt, &fold_grid_pts, 0.0).len() < n {
             notes.push(format!("Hue Shaping left {n} fold(s) the fold guard couldn't remove; fitted without it"));
             alt
         } else {
@@ -1162,8 +1287,12 @@ pub fn match_opendrt(
     };
 
     let mut frozen = settings.freeze.clone();
-    let (mut cfg, mut start) = fit(&frozen);
-    cfg = finish(cfg, &frozen, &mut notes);
+    // Off for this display (see `preset_config`), and fitting it would switch it back on.
+    if dgamut == DrtGamut::P3D60 {
+        frozen.push("cwp_lm".into());
+    }
+    let (mut cfg, mut start) = fit(&frozen, &mut reused);
+    cfg = finish(cfg, &frozen, &mut notes, &mut reused);
     let mut safety = safety_checks(&cfg, &ring_space, &output);
     if !safety.reversals.is_empty() && settings.auto_freeze_brilliance && !frozen.iter().any(|f| f == "brl") {
         notes.push(format!(
@@ -1171,10 +1300,18 @@ pub fn match_opendrt(
             safety.reversals.len()
         ));
         frozen.push("brl".into());
-        (cfg, start) = fit(&frozen);
-        cfg = finish(cfg, &frozen, &mut notes);
+        (cfg, start) = fit(&frozen, &mut reused);
+        cfg = finish(cfg, &frozen, &mut notes, &mut reused);
         safety = safety_checks(&cfg, &ring_space, &output);
     }
+    let xyzs = |v: &[Vec3]| v.iter().flat_map(|x| [x.x, x.y, x.z]).collect::<Vec<_>>().into_iter();
+    let layer_key = |step: &str| {
+        Key::new(step)
+            .of(&(input, ring_space, output, scorer))
+            .numbers(noise_ref.iter().chain(&grid_ref).flat_map(|r| [r.0, r.1]))
+            .numbers(xyzs(&noise_pts))
+            .numbers(xyzs(&grid_pts))
+    };
     // Hue Shaping's film layers and polynomials (D57), refitting the look values with them.
     if settings.hue_layers && cfg.hue_shape.is_some() {
         let cams: Vec<Vec3> = hue_layers::training(&input, &ring_space, &output).into_iter().filter(|c| in_lut(c)).collect();
@@ -1196,9 +1333,13 @@ pub fn match_opendrt(
             noise_cap: cap,
             fold_grid: &fold_grid_pts,
             stock_roughness: safety.stock_roughness,
-            threads: nthreads,
         };
-        match layers.fit() {
+        let key = layer_key("film layers").of(&(cfg, &frozen, settings.hue_shape_noise, cap)).numbers(xyzs(&cams)).numbers(xyzs(&targets));
+        let (r, again) = remember(key, || layers.fit());
+        if again {
+            reused.push("Film Layers".into());
+        }
+        match r {
             Ok(c) => {
                 cfg = c;
                 safety = safety_checks(&cfg, &ring_space, &output);
@@ -1224,9 +1365,13 @@ pub fn match_opendrt(
             noise_cap: cap,
             fold_grid: &fold_grid_pts,
             stock_roughness: safety.stock_roughness,
-            threads: nthreads,
         };
-        match spline.fit() {
+        let key = layer_key("TPS3D").of(&(cfg, settings.hue_shape_noise, cap)).numbers(xyzs(&cams)).numbers(xyzs(&targets));
+        let (r, again) = remember(key, || spline.fit());
+        if again {
+            reused.push("TPS3D".into());
+        }
+        match r {
             Ok(s) => {
                 if let Some(hs) = cfg.hue_shape.as_mut() {
                     hs.spline = Some(s);
@@ -1264,6 +1409,10 @@ pub fn match_opendrt(
     let best_preset = prob.score(&tinted(preset_config(&base, l, t, c, grey0)));
     let fitted = prob.score(&cfg);
     let drt = OpenDrt::new(&cfg);
+    let white = axis.white().map(|(stops, xyz)| {
+        let o = drt.apply(to_di(&(whites::D65.to_xyz() * (0.18 * 2f64.powf(stops)))));
+        (WhiteReading::new(&xyz), WhiteReading::new(&prob.display_xyz(o)))
+    });
     let gray_axis_fitted = axis
         .whole_stops()
         .iter()
@@ -1276,13 +1425,14 @@ pub fn match_opendrt(
     // Noise report: every fit, on the cap's grid (finer than the limit's).
     let noise = {
         let (d, st) = (OpenDrt::new(&cfg), OpenDrt::new(&stock_cfg));
+        let (ours, stock) = (grid_ratios(&d), grid_ratios(&st));
         let pts: Vec<(f64, Vec3, (f64, f64), f64)> = grid_pts
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 // Whole stops by construction: the grid's colours sit at 0.18·2ˢ luminance.
                 let stops = ((cam_to_xyz * *c).y / 0.18).log2().round() + 0.0;
-                (stops, lut_lab(c), grid_ratio(&d, i), grid_ratio(&st, i).0)
+                (stops, lut_lab(c), ours[i], stock[i].0)
             })
             .collect();
         noise_report(&pts)
@@ -1314,30 +1464,21 @@ pub fn match_opendrt(
         fitted,
         samples_used,
         samples_total,
-        frozen,
+        // Not the one the display decides.
+        frozen: frozen.into_iter().filter(|f| f != "cwp_lm" || settings.freeze.contains(f)).collect(),
         gray_axis: axis.whole_stops(),
         gray_axis_fitted,
+        white,
         safety,
         noise,
         notes,
         seconds: t0.elapsed().as_secs_f64(),
+        reused: {
+            let mut seen = std::collections::HashSet::new();
+            reused.retain(|r| seen.insert(r.clone()));
+            reused
+        },
     })
-}
-
-pub(crate) fn parallel_map<T: Sync, R: Send + Default + Clone>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let mut out = vec![R::default(); items.len()];
-    let chunk = items.len().div_ceil(threads.max(1)).max(1);
-    std::thread::scope(|sc| {
-        for (o, it) in out.chunks_mut(chunk).zip(items.chunks(chunk)) {
-            let f = &f;
-            sc.spawn(move || {
-                for (a, b) in o.iter_mut().zip(it) {
-                    *a = f(b);
-                }
-            });
-        }
-    });
-    out
 }
 
 /// Output luminance (cd/m²) of a display code.
@@ -1352,11 +1493,13 @@ pub(crate) fn code_nits(output: &OutputSpace, o: [f32; 3]) -> f64 {
 pub fn exposure_reversals(cfg: &Config, ring_space: &InputSpace, output: &OutputSpace) -> Vec<Reversal> {
     let drt = OpenDrt::new(cfg);
     let mut out = Vec::new();
-    for (name, sweep) in exposure_sweeps(ring_space, output) {
+    let sweeps = exposure_sweeps(ring_space, output);
+    let codes = parallel_map(&sweeps, |(_, s)| drt.apply_all(s));
+    for ((name, _), codes) in sweeps.into_iter().zip(codes) {
         let mut prev: Option<f64> = None;
         let mut worst: Option<(f64, f64)> = None;
-        for (k, p) in sweep.iter().enumerate() {
-            let y = code_nits(output, drt.apply(*p));
+        for (k, o) in codes.into_iter().enumerate() {
+            let y = code_nits(output, o);
             if let Some(py) = prev {
                 // Allow float noise and the flat top of a clipped output.
                 if y < py * (1.0 - 2e-3) - 1e-4 {
@@ -1377,6 +1520,10 @@ pub fn exposure_reversals(cfg: &Config, ring_space: &InputSpace, output: &Output
 
 /// The sweeps [`exposure_reversals`] looks at: a name, and the input (DI) at each ⅛ stop.
 pub(crate) fn exposure_sweeps(ring_space: &InputSpace, output: &OutputSpace) -> Vec<(String, Vec<[f32; 3]>)> {
+    remember(Key::new("sweeps").of(&(ring_space, output)), || make_sweeps(ring_space, output)).0
+}
+
+fn make_sweeps(ring_space: &InputSpace, output: &OutputSpace) -> Vec<(String, Vec<[f32; 3]>)> {
     let mut colours = vec![("gray".to_string(), whites::D65.to_xyz() * 0.18)];
     for (limit, sats, what) in [
         (RingLimit::CameraAndDisplay, vec![0.5, 0.95], "display"),
@@ -1396,23 +1543,34 @@ pub(crate) fn exposure_sweeps(ring_space: &InputSpace, output: &OutputSpace) -> 
 /// Intermediate), over inputs inside `ring_space`'s gamut and at most 6 stops over 18%
 /// gray (the training range), ignoring channels that clip.
 pub(crate) fn roughness(cfg: &Config, ring_space: &InputSpace, n: usize) -> f64 {
-    let drt = OpenDrt::new(cfg);
-    let mut worst = 0f64;
-    for l in roughness_lines(ring_space, n) {
-        let o = l.map(|p| drt.apply(p));
-        for c in 0..3 {
-            // A channel clipping at 0 or 1 is a kink in every look; skip it.
-            if o.iter().any(|x| x[c] <= 1e-6 || x[c] >= 1.0 - 1e-6) {
-                continue;
+    remember(Key::new("roughness").of(&(cfg, ring_space, n)), || {
+        let drt = OpenDrt::new(cfg);
+        let lines = roughness_lines(ring_space, n);
+        let blocks: Vec<&[[[f32; 3]; 3]]> = lines.chunks(256).collect();
+        let worst = parallel_map(&blocks, |b| {
+            let mut worst = 0f64;
+            for o in drt.apply_all(b.as_flattened()).chunks(3) {
+                for c in 0..3 {
+                    // A channel clipping at 0 or 1 is a kink in every look; skip it.
+                    if o.iter().any(|x| x[c] <= 1e-6 || x[c] >= 1.0 - 1e-6) {
+                        continue;
+                    }
+                    worst = worst.max((o[0][c] - 2.0 * o[1][c] + o[2][c]).abs() as f64);
+                }
             }
-            worst = worst.max((o[0][c] - 2.0 * o[1][c] + o[2][c]).abs() as f64);
-        }
-    }
-    worst
+            worst
+        });
+        worst.into_iter().fold(0.0, f64::max)
+    })
+    .0
 }
 
 /// Every three neighbours along a line of the cube [`roughness`] looks at.
 pub(crate) fn roughness_lines(ring_space: &InputSpace, n: usize) -> Vec<[[f32; 3]; 3]> {
+    remember(Key::new("lines").of(&(ring_space, n)), || make_lines(ring_space, n)).0
+}
+
+fn make_lines(ring_space: &InputSpace, n: usize) -> Vec<[[f32; 3]; 3]> {
     let to_cam = ring_space.xyz_d65_to_rgb() * davinci::dwg_to_xyz();
     let v = |i: usize| i as f64 / (n - 1) as f64;
     let real: Vec<bool> = (0..n * n * n)
@@ -1444,16 +1602,9 @@ pub(crate) fn roughness_lines(ring_space: &InputSpace, n: usize) -> Vec<[[f32; 3
 pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &OutputSpace) -> Safety {
     let drt = OpenDrt::new(cfg);
     let n = 17;
-    let mut finite_in_range = true;
-    for r in 0..n {
-        for g in 0..n {
-            for b in 0..n {
-                let v = |i: usize| -0.05 + 1.1 * i as f32 / (n - 1) as f32;
-                let o = drt.apply([v(r), v(g), v(b)]);
-                finite_in_range &= o.iter().all(|x| x.is_finite() && (0.0..=1.0).contains(x));
-            }
-        }
-    }
+    let v = |i: usize| -0.05 + 1.1 * i as f32 / (n - 1) as f32;
+    let cube: Vec<[f32; 3]> = (0..n * n * n).map(|i| [v(i / n / n), v(i / n % n), v(i % n)]).collect();
+    let finite_in_range = render(&drt, &cube).iter().flatten().all(|x| x.is_finite() && (0.0..=1.0).contains(x));
     let stock_roughness = (0..LOOK_PRESET_LABELS.len())
         .map(|l| {
             let mut c = preset_config(cfg, l, 0, 2, cfg.grey_nits);
@@ -1462,7 +1613,7 @@ pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &Outp
         })
         .fold(0.0, f64::max);
     let grid = fold_scan_grid(ring_space, output);
-    let folds = |c: &Config| fold_scan(c, &grid, 0.0, threads(0)).len();
+    let folds = |c: &Config| fold_scan(c, &grid, 0.0).len();
     let stock_folds = (0..LOOK_PRESET_LABELS.len())
         .map(|l| {
             let mut c = preset_config(cfg, l, 0, 2, cfg.grey_nits);
@@ -1639,8 +1790,8 @@ mod tests {
         let stock = Config::from_presets(&Presets::default()).unwrap();
         let mid = fold_measure(&OpenDrt::new(&stock), to_di(&(whites::D65.to_xyz() * 0.18))).unwrap();
         assert!(mid > 0.1 && mid <= 1.0 + 1e-9, "{mid}");
-        assert_eq!(fold_scan(&stock, &grid, 0.0, 0).len(), 0);
-        assert!(fold_scan(&folding_config(0), &grid, 0.0, 0).len() > 50);
+        assert_eq!(fold_scan(&stock, &grid, 0.0).len(), 0);
+        assert!(fold_scan(&folding_config(0), &grid, 0.0).len() > 50);
     }
 
     /// A "LUT" that folds: the fit follows it, and the fold guard refits the folds away.
@@ -1660,6 +1811,30 @@ mod tests {
         assert!(off.safety.folds > m.safety.folds);
         assert!(m.safety.folds <= m.safety.stock_folds, "{:?}", m.safety);
         assert!(m.fitted.mean < off.fitted.mean + 0.5, "the guard costs little: {:?} vs {:?}", m.fitted, off.fitted);
+    }
+
+    /// Changing a later step's setting reuses the steps before it; asking again reuses all.
+    #[test]
+    fn matches_reuse_earlier_steps() {
+        let drt = OpenDrt::new(&Config::from_presets(&Presets { look: 3, ..Presets::default() }).unwrap());
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, (o[1] * 0.97) as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let quiet = MatchSettings { max_iterations: 8, starts: 1, hue_layers: false, ..MatchSettings::default() };
+        let run = |s: &MatchSettings| match_opendrt(&lut, None, input, rec709(), s).unwrap();
+        let first = run(&quiet);
+        assert!(first.reused.is_empty(), "{:?}", first.reused);
+        let louder = run(&MatchSettings { hue_shape_noise: 0.0, ..quiet.clone() });
+        assert!(louder.reused.contains(&"look values".to_string()), "{:?}", louder.reused);
+        assert!(!louder.reused.contains(&"Hue Shaping".to_string()), "{:?}", louder.reused);
+        let again = run(&quiet);
+        assert!(again.reused.contains(&"Hue Shaping".to_string()), "{:?}", again.reused);
+        assert_eq!(again.config, first.config);
+        // Another output is another match.
+        let p3 = OutputSpace::new(DisplayGamut::P3D65, rec709().transfer);
+        assert!(match_opendrt(&lut, None, input, p3, &quiet).unwrap().reused.is_empty());
     }
 
     /// A "LUT" that is a preset with a per-hue saturation and hue twist OpenDRT's own
@@ -1763,7 +1938,7 @@ mod tests {
             tone.apply_to(&mut c.look);
             let mut plain = c;
             plain.hue_shape.as_mut().unwrap().spline = None;
-            let n = |c: &Config| fold_scan(c, &grid, 0.0, 0).len();
+            let n = |c: &Config| fold_scan(c, &grid, 0.0).len();
             assert!(n(&c) <= n(&plain), "tonescale {t}: {} vs {}", n(&c), n(&plain));
         }
     }
@@ -1805,7 +1980,7 @@ mod tests {
         assert_eq!((m.config.look.tn_con, m.config.grey_nits), (off.config.look.tn_con, off.config.grey_nits));
         let grid = fold_scan_grid(&input, &rec709());
         for amt in [0.0, 0.3, 0.6] {
-            assert_eq!(fold_scan(&Config { hue_shape_amount: amt, ..m.config }, &grid, 0.0, 0).len(), 0, "amount {amt}");
+            assert_eq!(fold_scan(&Config { hue_shape_amount: amt, ..m.config }, &grid, 0.0).len(), 0, "amount {amt}");
         }
     }
 
