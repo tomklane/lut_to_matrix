@@ -1079,7 +1079,7 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
   (about 200 unknowns). The look has to move with them: with the look fixed the prototype
   reached 1.51 held out instead of 1.07. Slopes by the polynomials are exact (they are
   linear in the shift); penalties only cost slopes where active. Two starts for the layers'
-  turning points (±4, ±2 stops); the closer after the first round is carried on.
+  turning points (±4, ±2 stops); the closer after the first round is carried on (both, since D68).
 - **Penalties:** as D56, plus folds at Amount 0 and with each of the 13 stock tonescales (a
   fit without this had up to 40 folds on six of them), sharpness and reversals of the look
   alone, and the polynomials' volume ≥ 0.25 on a grid of the whole domain.
@@ -1191,3 +1191,64 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - Checked in a browser for every view at 940 (the smallest window), 1200 and 1600 px, also with
   wider letter spacing as a stand-in for other system fonts: no text outside its box, no control
   cut, no text under a control.
+
+## D65 — Work is done once, and shared evenly (user request 2026-12-31)
+- Profile of a 0.22.0 match: 82% of the time in OpenDRT's pixel math, about half of that in fold
+  scans, and 45% of those scans repeated an earlier one exactly.
+- **Remembered** (`work.rs`): each step of a match (look values, Hue Shaping, fold guard, Film
+  Layers, TPS3D) and each fold scan and roughness measure is kept until the app closes, under
+  a 128-bit fingerprint of *everything* it depends on: the LUT's colours at the samples, spaces,
+  settings that step reads, and the values it starts from. So changing only the noise setting
+  reuses the look values, turning TPS3D on reuses all the rest, and going back to earlier
+  settings returns the finished fit. A setting a step doesn't read isn't in its fingerprint; a
+  new setting that it does read must be added there.
+- The report says which steps were reused (`reused`).
+- **Shared:** rayon's work stealing instead of one fixed slice per thread, so slow (efficiency)
+  cores don't hold up fast ones. Batch jobs and the parts within a match use the same threads.
+- Results don't depend on the number of threads: jobs come back in order, and nothing is summed
+  in arrival order. Checked: 1 and 2 threads give the same preset, bit for bit.
+
+## D66 — OpenDRT on eight colours at once (user request 2026-12-31)
+- `wide.rs` runs the DCTL's operations on arrays of eight f32. Plain Rust, no intrinsics: the
+  compiler turns it into SSE2 or NEON, and into AVX2 where the CPU has it. log2, exp2, sin,
+  cos and atan2 are computed in f64 from polynomials. 2.7–4× as fast per core.
+- It is within 8.1e-6 of the one-at-a-time port in code value (95% of values are identical), a
+  hundredth of a 10-bit step. The port stays the reference for the DCTL (D27) and its parity
+  test; a test holds the two together over every stage, look and display.
+- Closures there must be inlined: one that isn't is compiled without AVX2.
+- GPU was considered: f32 differences between GPUs, and a second copy of the math to keep in
+  step, for a job that is now mostly short batches between solver steps.
+
+## D67 — P3-D60, and the LUT's white is measured and shown (user request 2026-12-31)
+- Measured on the user's prints: N = D60, C = D65 and W = D55, all within 0.0002 xy, in Rec.709,
+  sRGB, P3-D65 and DCI versions. The fitted preset keeps that white (Tone Tint): nothing is
+  normalized to D65.
+- What was wrong: a LUT *for a P3-D60 display* had no matching output and was read as P3-DCI, so
+  its white came out greenish. **P3-D60** is now an output (white: ACES, x 0.32168 y 0.33767).
+- Names can mislead: "P3 D60" is also used for a D60 white on a DCI projector. If the LUT's own
+  white is D60 as DCI and not as P3-D60, it's DCI.
+- P3 with a D55 white isn't an output; a note says so.
+- On a P3-D60 display, OpenDRT lets grays under the *Creative White Range* fall to the display's
+  own white, so Tone Tint would be added to D60 instead of D65. The range is kept at 0 there.
+- Every match reports the white of the LUT and of the preset: x, y, nits, and D50, D55, D60, D65
+  or DCI if within 0.003 Δu′v′. A name that says one white while the LUT measures another (by
+  more than 0.004) gets a note: usually the output display is set wrong.
+- The Matrix tab is a separate choice (D65 or *preserve LUT white*) and is unchanged.
+
+## D68 — Closer Film Layers fits (2026-12-31)
+Found while checking that D65 and D66 change nothing: with rounding alone changed, a fit could end
+0.2 ΔE better or worse. Three causes, fixed:
+- **Limits in the solver:** a step past a slider's end was cut back, which spoils it for all
+  other values. Now those at an end are held there and the rest solved again.
+- **Folds were measured after the final clamp.** Just under white, one of the six neighbours
+  clips and bends the slope: a "fold" no refit could remove, which cost whole fits. Slopes are
+  now taken before the clamp, for the scans and the penalties alike; colours that clip are
+  still left out.
+- **Both starts are finished**, not just the one ahead after the first round. The best counts
+  its error and its noisiest colour (0.25 ΔE per 1× above 1.3×).
+- Without a noise cap, colours above 1.2× on the report's grid now join the noise penalty: single
+  dark colours between the coarser grid's points could reach 2×.
+- Seven more LUTs: six 0.00–0.09 closer, one 0.09 further (0.81 → 0.90); all without folds, and
+  1.8–4.9× as fast on two cores.
+- Four LUTs, mean ΔE2000 (noisiest colour) 0.22.0 → now: 1.07 (1.24×) → 0.82 (1.25×), 0.93
+  (1.20×) → 0.97 (1.25×), 0.89 (1.24×) → 0.80 (1.19×), 1.63 → 1.50 (1.24×).

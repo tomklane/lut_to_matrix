@@ -273,7 +273,7 @@ low-chroma colour (3,000 colours, −6 to +2 stops), and the report shows the re
   about the LUT's, or a little under (`--hue-shape-noise 1` / `2`).
 - *At most +20%*, *At most +10%*, *No more than the LUT*: no colour gets more brightness
   noise than that, against the LUT (`--noise-cap 1.2` / `1.1` / `1.0`). These cost match
-  (on a print LUT: mean ΔE2000 0.92 / 1.08 / 1.52 against 0.78) and fits take minutes;
+  (on a print LUT: mean ΔE2000 0.92 / 1.08 / 1.52 against 0.78) and take two to three times as long;
   they work with Hue Shaping off too.
 
 Presets are named as the batch names a full LUT (your stock names, e.g.
@@ -282,6 +282,15 @@ The report compares the stock Standard look, the best unmodified preset and the 
 runs safety checks (output range, luminance never falling as exposure rises, smoothness,
 no folds). A **fold** is a place where neighbouring colours swap order, which shows as an
 edge in a smooth gradient; any the fit leaves are refitted away (`--no-fold-guard` to skip).
+
+**The LUT's white is kept.** A LUT whose white is D60 (or D55, or anything else) gives a preset
+with that white; nothing is normalized to D65. The report shows both whites, and warns when a
+LUT named for one white measures as another, which usually means the output display is set
+wrong. Outputs are Rec.709, P3-D65, P3-D60, P3-DCI and Rec.2020.
+
+**Trying settings.** Matching the same LUT again with another setting only redoes the steps that
+setting changes: another noise level keeps the look values, adding TPS3D keeps everything
+else, and going back to settings already tried is immediate. This lasts until the app closes.
 
 **Presets are yours and stay on your machine.** The app ships no LUT Match presets; each
 fit is saved as a JSON file in your preset library (`lutmatrix opendrt presets path`):

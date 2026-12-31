@@ -6,6 +6,28 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-31
+
+### Added
+- **OpenDRT matches are about two to five times as fast**: OpenDRT's math runs on eight colours
+  at once (DECISIONS D66), all cores are kept busy, and no check is done twice (D65).
+- **Trying settings is quicker still**: matching the same LUT again redoes only the steps the
+  changed setting affects, and going back to earlier settings is immediate. The result
+  says how long it took and how many steps were reused.
+- **P3-D60** as an output display (DECISIONS D67).
+- The **white of the LUT and of the preset** in OpenDRT Match, reports and the command line, with
+  a note when a LUT's name says one white and it measures another.
+
+### Fixed
+- LUTs made for a P3-D60 display were read as P3-DCI, which gave them a greenish white. LUTs
+  named sRGB are read as Rec.709 primaries with confidence, and P3 with a D55 white gets a note.
+- Colours just under white were sometimes taken for folds, which cost match or a whole Film
+  Layers fit (DECISIONS D68).
+
+### Changed
+- Film Layers fits are closer on most LUTs, and single dark colours no longer get far more noise
+  than the LUT gives them (D68). Presets fitted before are unchanged; fit again for the new result.
+
 ## [0.22.0] - 2026-12-25
 
 ### Added
