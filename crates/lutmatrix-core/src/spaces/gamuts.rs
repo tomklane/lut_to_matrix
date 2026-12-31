@@ -137,6 +137,13 @@ pub const P3_DCI: Primaries = Primaries {
     ..P3_D65
 };
 
+/// P3 primaries with the ACES white (≈ D60), as OpenDRT's "P3-D60" display and theatrical
+/// "P3 D60" LUTs have it. White: SMPTE ST 2065-1:2012 §4.1.
+pub const P3_D60: Primaries = Primaries {
+    white: whites::ACES,
+    ..P3_D65
+};
+
 /// Scene exposure as ACES ADX sees it: the primaries of `EXP_TO_ACES`, so that this gamut's
 /// RGB → XYZ matrix is that matrix followed by AP0 → XYZ (to the CTL's 5 decimals). Source:
 /// AMPAS aces-dev v1.3, `ACEScsc.Academy.ADX10_to_ACES.ctl`; white = ACES.

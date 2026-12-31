@@ -13,15 +13,17 @@ use crate::math::{Mat3, Primaries, Vec3};
 #[serde(rename_all = "snake_case")]
 pub enum DisplayGamut {
     P3D65,
+    P3D60,
     P3Dci,
     Rec709,
     Rec2020,
 }
 
 impl DisplayGamut {
-    pub const ALL: [DisplayGamut; 4] = [
+    pub const ALL: [DisplayGamut; 5] = [
         DisplayGamut::Rec709,
         DisplayGamut::P3D65,
+        DisplayGamut::P3D60,
         DisplayGamut::P3Dci,
         DisplayGamut::Rec2020,
     ];
@@ -29,6 +31,7 @@ impl DisplayGamut {
     pub fn primaries(self) -> Primaries {
         match self {
             DisplayGamut::P3D65 => gamuts::P3_D65,
+            DisplayGamut::P3D60 => gamuts::P3_D60,
             DisplayGamut::P3Dci => gamuts::P3_DCI,
             DisplayGamut::Rec709 => gamuts::REC709,
             DisplayGamut::Rec2020 => gamuts::REC2020,
@@ -38,6 +41,7 @@ impl DisplayGamut {
     pub fn name(self) -> &'static str {
         match self {
             DisplayGamut::P3D65 => "P3-D65",
+            DisplayGamut::P3D60 => "P3-D60",
             DisplayGamut::P3Dci => "P3-DCI",
             DisplayGamut::Rec709 => "Rec.709",
             DisplayGamut::Rec2020 => "Rec.2020",
