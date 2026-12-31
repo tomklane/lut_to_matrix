@@ -313,11 +313,14 @@ struct OdrtRequest {
 #[tauri::command]
 async fn opendrt_fit(req: OdrtRequest, state: State<'_, AppState>) -> CmdResult<OpenDrtMatch> {
     let lut = load_cached(&state, &req.path)?;
-    let name = Some(file_name(&req.path));
-    let m = tauri::async_runtime::spawn_blocking(move || match_opendrt(lut.as_ref(), name, req.input, req.output, &req.settings))
+    let file = file_name(&req.path);
+    let name = Some(file.clone());
+    let mut m = tauri::async_runtime::spawn_blocking(move || match_opendrt(lut.as_ref(), name, req.input, req.output, &req.settings))
         .await
         .map_err(err)?
         .map_err(err)?;
+    let words = stock_names().full_name(&file).unwrap_or(file);
+    m.notes.extend(m.white.as_ref().and_then(|w| w.0.against_name(&words)));
     *state.odrt.lock().unwrap() = Some(m.clone());
     Ok(m)
 }

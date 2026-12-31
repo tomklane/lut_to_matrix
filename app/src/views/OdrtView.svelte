@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { api, type GrayPoint } from "../lib/api";
+  import { api, type GrayPoint, type WhiteReading } from "../lib/api";
   import { app, cameraName, fmt, gamutLabel, metricLabel, transferLabel } from "../lib/state.svelte";
   import { confirmAsk } from "../lib/platform";
   import Segmented from "../lib/ui/Segmented.svelte";
@@ -29,9 +29,9 @@
     { id: "off", label: "Off", hint: "No noise check", shaping: 0, cap: null },
     { id: "balanced", label: "Balanced", hint: "Keeps Hue Shaping from adding noise; typical noise about the LUT's", shaping: 1, cap: null, shapeOnly: true },
     { id: "quieter", label: "Quieter", hint: "Pushes typical noise a little under the LUT's; a few colours can still be noisier", shaping: 2, cap: null, shapeOnly: true },
-    { id: "plus20", label: "At most +20%", hint: "No colour gets more than 20% more brightness noise than the LUT gives it. Costs a little match; fits take about a minute", shaping: 1, cap: 1.2 },
-    { id: "plus10", label: "At most +10%", hint: "No colour gets more than 10% more brightness noise than the LUT. Costs some match; fits take a minute or two", shaping: 1, cap: 1.1 },
-    { id: "lut", label: "No more than the LUT", hint: "No colour gets more brightness noise than the LUT gives it. Costs the most match; fits take a few minutes", shaping: 1, cap: 1.0 },
+    { id: "plus20", label: "At most +20%", hint: "No colour gets more than 20% more brightness noise than the LUT gives it. Costs a little match, and time", shaping: 1, cap: 1.2 },
+    { id: "plus10", label: "At most +10%", hint: "No colour gets more than 10% more brightness noise than the LUT. Costs some match, and time", shaping: 1, cap: 1.1 },
+    { id: "lut", label: "No more than the LUT", hint: "No colour gets more brightness noise than the LUT gives it. Costs the most match, and time", shaping: 1, cap: 1.0 },
   ];
   function getNoise(): NoiseLevel {
     const cap = app.match.noise_cap ?? null;
@@ -142,6 +142,8 @@
     ...(m?.config.hue_shape?.layers ? ["Film Layers"] : []),
     ...(m?.config.hue_shape?.spline ? ["TPS3D"] : []),
   ]);
+
+  const whiteXy = (w: WhiteReading) => `x ${fmt(w.x, 4)}, y ${fmt(w.y, 4)}`;
 
   // Noise result: the fit's noise against the LUT's.
   type NoiseView = "brightness" | "colour";
@@ -306,7 +308,7 @@
 
     {#if m}
       <div class="results fade-in" class:stale={app.odrtRunning}>
-        <div class="group-title">Result — mean {metric} over {m.samples_used} samples</div>
+        <div class="group-title">Result — mean {metric} over {m.samples_used} samples · {fmt(m.seconds, m.seconds < 10 ? 1 : 0)} s{#if m.reused?.length}, reusing {m.reused.length} earlier {m.reused.length === 1 ? "step" : "steps"}{/if}</div>
         <div class="card">
           {#each bars as b (b.label)}
             <div class="bar">
@@ -326,6 +328,12 @@
         {#if gray.length}
           <div class="group-title">Gray axis — cast from D65</div>
           <div class="card gray">
+            {#if m.white}
+              <div class="stats num">
+                <div><b>{m.white[0].name ?? "Custom"}</b><span class="sub muted">the LUT's white · {whiteXy(m.white[0])}</span></div>
+                <div><b>{m.white[1].name ?? "Custom"}</b><span class="sub muted">the preset's white · {whiteXy(m.white[1])}</span></div>
+              </div>
+            {/if}
             {#if hasFitted}
               <div class="gray-head">
                 <span class="muted">{showFitted ? `The fitted OpenDRT${tintOn ? ", with its Tone Tint" : ""}` : "The LUT"}</span>
