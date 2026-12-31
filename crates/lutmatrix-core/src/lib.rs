@@ -21,6 +21,7 @@ pub mod opendrt_match;
 pub mod preset_store;
 pub mod sample;
 pub mod spaces;
+mod tone_first;
 mod tone_swap;
 mod work;
 

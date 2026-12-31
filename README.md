@@ -250,6 +250,10 @@ by smooth curves around the hue circle, faded out towards neutral, for shadows a
 highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
 hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
 Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
+The **tonescale is fitted first**, to the LUT's grays alone: its controls come in one group at a
+time, always from the same start, and are held lightly to simple settings. The look is then
+fitted on top and can only nudge the tonescale. So LUTs with nearly the same tone curve get
+nearly the same tonescale settings.
 **Hold with any tonescale** (on by default, `--own-tonescale-only` to skip): a LUT shows its look
 with one tone curve only, which leaves open what a preset does when Resolve's Tonescale Preset
 menu swaps the curve. So the look is also fitted under the 13 stock tonescales: a colour should
