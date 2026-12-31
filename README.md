@@ -250,6 +250,11 @@ by smooth curves around the hue circle, faded out towards neutral, for shadows a
 highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
 hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
 Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
+**Hold with any tonescale** (on by default, `--own-tonescale-only` to skip): a LUT shows its look
+with one tone curve only, which leaves open what a preset does when Resolve's Tonescale Preset
+menu swaps the curve. So the look is also fitted under the 13 stock tonescales: a colour should
+then have the hue and saturation the LUT gives it at the brightness it is shown at. The report
+gives the mean error under each. It costs a little match with the LUT's own tonescale.
 **Film Layers** (on by default, `--no-layers` to skip) follow hue warping that changes with
 exposure and saturation, which curves around the hue circle can't. Two film layers mix the
 colour channels in a scale that is linear in the shadows and logarithmic above, as a print

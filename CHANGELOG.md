@@ -6,6 +6,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-31
+
+### Added
+- **Hold with any tonescale** (on by default; DECISIONS D69): the look is also fitted under
+  OpenDRT's 13 stock tonescales, so choosing another Tonescale Preset in Resolve keeps the LUT's
+  saturation and hue. `--own-tonescale-only` turns it off in the command line.
+- The result shows how closely the look holds under those tonescales.
+
+### Fixed
+- Presets of nearly identical LUTs could differ a lot in saturation once another tonescale was
+  chosen. Fit such presets again; saved ones don't change.
+- Film Layers fits no longer fail for a fold at a Hue Shaping Amount of 0.25 or 0.75: the fit now
+  works against folds there too, not only checks for them.
+
+### Changed
+- With *Hold with any tonescale* on, some LUTs match a little less closely with their own
+  tonescale, and matching takes longer. Turn it off for the closest match.
+
 ## [0.23.0] - 2026-12-31
 
 ### Added
