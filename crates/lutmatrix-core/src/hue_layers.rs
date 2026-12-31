@@ -92,6 +92,11 @@ pub(crate) struct LayerFit<'a> {
     /// Training colours ([`training`]) and the LUT's display XYZ for them.
     pub cams: &'a [Vec3],
     pub targets: &'a [Vec3],
+    /// Colours under other tonescales (D69): (Tonescale Preset index, training colour, what
+    /// it should show).
+    pub swaps: &'a [(usize, usize, Vec3)],
+    /// Weight of those against the LUT's own colours.
+    pub swap_weight: f64,
     /// Camera colours for the noise limit, with the LUT's (brightness, colour) noise.
     pub noise_pts: &'a [Vec3],
     pub noise_ref: &'a [(f64, f64)],
@@ -131,19 +136,31 @@ const NOISY_FROM: f64 = 1.3;
 type Run = (Vec<f64>, Vec<(f64, Vec<f64>)>);
 
 /// How a point is rendered: Hue Shaping at full, half, or off; then, at full, with each
-/// stock tonescale (index − 2).
+/// stock tonescale (index − 2); then at a quarter and three quarters.
 type At = usize;
 const FULL: At = 0;
 const HALF: At = 1;
 const OFF: At = 2;
-const LOOKS: usize = 3 + 13;
+const QUARTER: At = OFF + 14;
+const MOST: At = OFF + 15;
+const LOOKS: usize = 5 + 13;
 /// Each of those again without the final clamp, for folds ([`crate::opendrt_match::fold_measure`]).
 const VARIANTS: usize = 2 * LOOKS;
+
+/// Hue Shaping's amount in a variant that has it.
+fn amount(at: At) -> f64 {
+    match at {
+        QUARTER => 0.25,
+        HALF => 0.5,
+        MOST => 0.75,
+        _ => 1.0,
+    }
+}
 
 fn variant(c: &Config, at: At) -> Config {
     match at {
         FULL => *c,
-        HALF => at_amount(c, 0.5),
+        QUARTER | HALF | MOST => at_amount(c, amount(at) as f32),
         OFF => off(c),
         t if t < LOOKS => with_tone(c, t - OFF),
         t => open_ended(&variant(c, t - LOOKS)),
@@ -297,7 +314,7 @@ impl LayerFit<'_> {
         let mut r = [0.0; 3];
         match kind {
             Kind::Colour(i, w) => {
-                let t = uniform(&self.scorer, &self.targets[i]);
+                let t = uniform(&self.scorer, self.targets.get(i).unwrap_or_else(|| &self.swaps[i - self.targets.len()].2));
                 let m = weights(&self.scorer, &t);
                 let v = uniform(&self.scorer, &self.xyz(o[0])) - t;
                 r = std::array::from_fn(|a| (0..3).map(|b| m[a][b] * v[b]).sum::<f64>());
@@ -474,7 +491,7 @@ impl LayerFit<'_> {
                         continue;
                     }
                     // By the polynomials' coefficients: through the shift they add.
-                    let (d, amt) = (d.get(at), if at % LOOKS == HALF { 0.5 } else { 1.0 });
+                    let (d, amt) = (d.get(at), amount(at % LOOKS));
                     let around: Vec<([f32; 3], f32)> = d
                         .ratios_all(&pts)
                         .into_iter()
@@ -593,6 +610,13 @@ impl LayerFit<'_> {
             base_terms.push(Term { kind: Kind::Colour(i, w), at: FULL, pts: vec![self.di(c)] });
             base_terms.push(Term { kind: Kind::Colour(i, w * W_OFF), at: OFF, pts: vec![self.di(c)] });
         }
+        if self.swap_weight > 0.0 {
+            base_terms.extend(self.swaps.iter().enumerate().map(|(k, (tone, i, _))| Term {
+                kind: Kind::Colour(self.targets.len() + k, self.swap_weight),
+                at: OFF + tone,
+                pts: vec![self.di(&self.cams[*i])],
+            }));
+        }
         let noise_term = |c: &Vec3, r: (f64, f64)| -> Option<Term> {
             (r.0 > 1e-6 && r.1 > 1e-6).then(|| Term { kind: Kind::Noise(r), at: FULL, pts: noise_six(c).map(|p| self.di(&p)).to_vec() })
         };
@@ -699,7 +723,7 @@ impl LayerFit<'_> {
         // How good a run's end is: its error, and its noisiest colour.
         let grade = |r: &Run| -> f64 {
             let (Some((e, _)), Some(c)) = (r.1.last(), end(r)) else { return f64::MAX };
-            e + NOISY * (self.noise_ratios(&c).into_iter().fold(0.0, f64::max) - NOISY_FROM).max(0.0)
+            e + self.swap_error(&c) + NOISY * (self.noise_ratios(&c).into_iter().fold(0.0, f64::max) - NOISY_FROM).max(0.0)
         };
         let runs: Vec<Run> = parallel_map(&STARTS, |t| run(*t));
         let mut graded: Vec<(f64, Run)> = runs.into_iter().map(|r| (grade(&r), r)).collect();
@@ -760,6 +784,19 @@ impl LayerFit<'_> {
         let o = render(&d, &self.cams.iter().map(|c| self.di(c)).collect::<Vec<_>>());
         let e: Vec<f64> = o.iter().zip(self.targets).map(|(o, t)| self.scorer.delta(&self.xyz(as_f64(*o)), t)).collect();
         e.iter().map(|v| if v.is_finite() { *v } else { 1e3 }).sum::<f64>() / e.len() as f64
+    }
+
+    /// The same for the colours under stock tonescales, as much as they count.
+    fn swap_error(&self, cfg: &Config) -> f64 {
+        if self.swap_weight <= 0.0 || self.swaps.is_empty() {
+            return 0.0;
+        }
+        let e = parallel_map(&TONES, |&t| {
+            let of: Vec<_> = self.swaps.iter().filter(|s| s.0 == t).collect();
+            let o = OpenDrt::new(&with_tone(cfg, t)).apply_all(&of.iter().map(|s| self.di(&self.cams[s.1])).collect::<Vec<_>>());
+            o.iter().zip(of).map(|(o, s)| self.scorer.delta(&self.xyz(as_f64(*o)), &s.2)).sum::<f64>()
+        });
+        e.iter().sum::<f64>() / self.swaps.len() as f64
     }
 
     fn folds(&self, c: &Config) -> usize {
@@ -831,7 +868,7 @@ struct Gates {
 }
 
 /// `c` with a stock tonescale at 10 nits, as the DCTL's Tonescale Preset menu gives it.
-fn with_tone(c: &Config, tonescale: usize) -> Config {
+pub(crate) fn with_tone(c: &Config, tonescale: usize) -> Config {
     let mut c = *c;
     if let Some(t) = ToneParams::preset(tonescale) {
         t.apply_to(&mut c.look);

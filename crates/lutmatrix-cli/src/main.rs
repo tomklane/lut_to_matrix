@@ -173,6 +173,9 @@ struct BatchArgs {
     /// See `opendrt fit --no-layers`.
     #[arg(long)]
     no_layers: bool,
+    /// See `opendrt fit --own-tonescale-only`.
+    #[arg(long)]
+    own_tonescale_only: bool,
     /// See `opendrt fit --tps`.
     #[arg(long)]
     tps: bool,
@@ -252,6 +255,10 @@ enum OdrtCmd {
         /// exposure and saturation).
         #[arg(long)]
         no_layers: bool,
+        /// Fit the look with its own tonescale only. By default its colour is also held under
+        /// every stock tonescale, for use with the DCTL's Tonescale Preset menu.
+        #[arg(long)]
+        own_tonescale_only: bool,
         /// Add a TPS3D spline on top of Hue Shaping: heavy to render; for LUTs the rest
         /// can't follow.
         #[arg(long)]
@@ -535,6 +542,16 @@ fn print_match(m: &OpenDrtMatch) {
         },
         None => "off",
     });
+    if let Some(worst) = m.tonescales.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+        let mean = m.tonescales.iter().map(|t| t.1).sum::<f64>() / m.tonescales.len() as f64;
+        println!(
+            "  {:<15} colour under the {} stock ones: mean {mean:.2}, most {:.2} ({})",
+            "Tonescales",
+            m.tonescales.len(),
+            worst.1,
+            worst.0
+        );
+    }
     if let Some((lut, fit)) = &m.white {
         println!("  {:<15} LUT {}, {:.1} nits; fitted {}, {:.1} nits", "White", lut.label(), lut.nits, fit.label(), fit.nits);
     }
@@ -675,6 +692,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         tone_tint: !a.no_tone_tint,
         hue_shape: !a.no_hue_shape,
         hue_layers: !a.no_layers,
+        any_tonescale: !a.own_tonescale_only,
         tps3d: a.tps,
         ..MatchSettings::default()
     };
@@ -770,6 +788,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
             no_tone_tint,
             no_hue_shape,
             no_layers,
+            own_tonescale_only,
             tps,
             hue_shape_noise,
             noise_cap,
@@ -795,6 +814,7 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 tone_tint: !no_tone_tint,
                 hue_shape: !no_hue_shape,
                 hue_layers: !no_layers,
+                any_tonescale: !own_tonescale_only,
                 tps3d: tps,
                 hue_shape_noise,
                 noise_cap,
