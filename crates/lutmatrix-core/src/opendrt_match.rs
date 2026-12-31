@@ -28,13 +28,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::difference::{Metric, Scorer};
-use crate::hue_layers::{self, LayerFit};
+use crate::hue_layers::{self, with_tone, LayerFit};
 use crate::hue_spline::{self, SplineFit};
 use crate::gray_axis::{GrayAxis, GrayPoint, WhiteReading, VISIBLE_DUV};
 use crate::lut::{Interpolation, Transform};
 use crate::math::{whites, Mat3, Vec3};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::curves::{di_decode, di_encode};
+use crate::tone_swap::{self, ToneCurve};
 use crate::work::{parallel_map, remember, render, with_threads, Key};
 use crate::spaces::{davinci, CameraSpaceId, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
 
@@ -91,10 +92,18 @@ pub struct MatchSettings {
     /// None: no cap. Works with Hue Shaping on or off; fits take a few minutes.
     #[serde(default)]
     pub noise_cap: Option<f64>,
+    /// Hold the look's colour under the stock tonescales too (D69), to what the LUT shows at the
+    /// brightness each gives a colour, so the Tonescale Preset menu keeps the look.
+    #[serde(default = "yes")]
+    pub any_tonescale: bool,
     /// Refit away any fold the fit leaves (D51).
     pub fold_guard: bool,
     /// Worker threads (0 = all cores).
     pub threads: usize,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for MatchSettings {
@@ -115,6 +124,7 @@ impl Default for MatchSettings {
             tps3d: false,
             hue_shape_noise: 1.0,
             noise_cap: None,
+            any_tonescale: true,
             fold_guard: true,
             threads: 0,
         }
@@ -321,6 +331,10 @@ pub struct OpenDrtMatch {
     pub noise: Option<NoiseReport>,
     pub notes: Vec<String>,
     pub seconds: f64,
+    /// The colour's mean error under each stock tonescale, against what the LUT shows at the
+    /// brightness it gives (D69): (its name, mean). Empty in older reports.
+    #[serde(default)]
+    pub tonescales: Vec<(String, f64)>,
     /// Stages taken from an earlier match of this LUT (D65); none in older reports.
     #[serde(default)]
     pub reused: Vec<String>,
@@ -489,6 +503,17 @@ struct Problem {
     prepared: Vec<Vec3>,
     output: OutputSpace,
     scorer: Scorer,
+    /// Colours under stock tonescales (D69), by tonescale.
+    swaps: Vec<Swapped>,
+}
+
+/// Colours under one stock tonescale: OpenDRT's input, what they should show, and the square
+/// root of their weight.
+struct Swapped {
+    tone: usize,
+    di: Vec<[f32; 3]>,
+    prepared: Vec<Vec3>,
+    weight: Vec<f64>,
 }
 
 /// OpenDRT display settings for a LUT output space.
@@ -520,7 +545,7 @@ impl Problem {
     fn new(samples: Vec<([f32; 3], Sample)>, output: OutputSpace, scorer: Scorer) -> Problem {
         let (di, samples): (Vec<_>, Vec<_>) = samples.into_iter().unzip();
         let prepared = samples.iter().map(|s| scorer.prepare(&s.target)).collect();
-        Problem { samples, di, prepared, output, scorer }
+        Problem { samples, di, prepared, output, scorer, swaps: Vec::new() }
     }
 
     /// Everything a fit to these samples depends on.
@@ -528,7 +553,37 @@ impl Problem {
         let v = self.samples.iter().zip(&self.di).flat_map(|(s, d)| {
             [d[0] as f64, d[1] as f64, d[2] as f64, s.target.x, s.target.y, s.target.z, s.weight]
         });
-        Key::new(step).of(&(self.output, self.scorer)).numbers(v)
+        let swapped = self.swaps.iter().flat_map(|s| {
+            let v = s.di.iter().zip(&s.prepared).zip(&s.weight);
+            v.flat_map(|((d, t), w)| [s.tone as f64, d[0] as f64, d[1] as f64, d[2] as f64, t.x, t.y, t.z, *w])
+        });
+        Key::new(step).of(&(self.output, self.scorer)).numbers(v).numbers(swapped)
+    }
+
+    /// Adds the colours `v` (tonescale, scene XYZ, what it should show, weight).
+    fn with_swaps(mut self, v: Vec<(usize, Vec3, Vec3, f64)>) -> Problem {
+        for (tone, x, shown, w) in v {
+            let k = self.swaps.iter().position(|s| s.tone == tone).unwrap_or_else(|| {
+                self.swaps.push(Swapped { tone, di: Vec::new(), prepared: Vec::new(), weight: Vec::new() });
+                self.swaps.len() - 1
+            });
+            let s = &mut self.swaps[k];
+            s.di.push(to_di(&x));
+            s.prepared.push(self.scorer.prepare(&shown));
+            s.weight.push(w.sqrt());
+        }
+        self
+    }
+
+    /// Weighted errors of `cfg` under the stock tonescales.
+    fn swap_errors(&self, cfg: &Config, r: &mut Vec<f64>) {
+        for s in &self.swaps {
+            let codes = OpenDrt::new(&with_tone(cfg, s.tone)).apply_all(&s.di);
+            r.extend(codes.iter().zip(&s.prepared).zip(&s.weight).map(|((o, t), w)| {
+                let d = self.scorer.delta_prepared(&self.scorer.prepare(&self.display_xyz(*o)), t);
+                w * if d.is_finite() { d } else { 1e3 }
+            }));
+        }
     }
 
     fn display_xyz(&self, code: [f32; 3]) -> Vec3 {
@@ -684,6 +739,8 @@ pub fn fit_tone_tint(cfg: &Config, grays: &[(f64, Vec3)]) -> Option<ToneTint> {
     Some(ToneTint { lg: std::array::from_fn(|j| at(TONE_TINT_LO as f64 + j as f64).map(|v| v as f32)) })
 }
 
+/// Weight of the colours under stock tonescales (D69) against the LUT's own.
+const SWAP_WEIGHT: f64 = 1.0;
 const GREY_MIN: f64 = 3.0;
 const GREY_MAX: f64 = 25.0;
 
@@ -929,6 +986,18 @@ fn match_on_pool(
             })
             .collect()
     };
+    // The LUT's colours under the stock tonescales (D69): what a scene colour should show, and
+    // which tonescale the i-th colour of a set is taken with.
+    let seen = |x: &Vec3| {
+        let code = input.encode(&(to_cam * x));
+        lut.in_domain_rgb(&code).then(|| target(&code))
+    };
+    let own_tone = ToneCurve::new(|x| seen(x).map(|v| v.y));
+    let tones: Vec<ToneCurve> =
+        (1..TONESCALE_PRESET_LABELS.len()).map(|t| ToneCurve::of(&with_tone(&preset_config(&base, 0, 0, 2, 10.0), t), &output)).collect();
+    let tone_of = |i: usize| 1 + ((i as f64 * 0.618_033_988_749_895).fract() * tones.len() as f64) as usize;
+    let shown_under = |tone: usize, x: &Vec3| tone_swap::carried(seen, &own_tone, &tones[tone - 1], x);
+    let swap_weight = if settings.any_tonescale { SWAP_WEIGHT } else { 0.0 };
     let samples = make_samples(colours);
     if samples.len() < 40 {
         return Err(MatchError::TooFewSamples(samples.len()));
@@ -964,7 +1033,14 @@ fn match_on_pool(
         });
     }
 
-    let prob = Problem::new(samples, output, scorer);
+    let swap_set = |colours: Vec<(Vec3, f64, bool)>| -> Vec<(usize, Vec3, Vec3, f64)> {
+        if swap_weight <= 0.0 {
+            return Vec::new();
+        }
+        let c = colours.into_iter().filter(|c| !c.2 && (to_cam * c.0).min() >= -1e-9).enumerate();
+        c.filter_map(|(i, (x, w, _))| Some((tone_of(i), x, shown_under(tone_of(i), &x)?, w * swap_weight * swap_weight))).collect()
+    };
+    let prob = Problem::new(samples, output, scorer).with_swaps(swap_set(training_colours(&ring_space, &output)));
     let mut reused: Vec<String> = Vec::new();
     let fold_grid_pts = fold_scan_grid(&ring_space, &output);
 
@@ -1013,8 +1089,9 @@ fn match_on_pool(
             let sqrt_w: Vec<f64> = prob.samples.iter().map(|s| s.weight.sqrt()).collect();
             let reg = settings.regularization;
             let resid = |u: &[f64]| -> Vec<f64> {
-                let mut r: Vec<f64> =
-                    prob.errors(&tinted(vars.apply(&cfg0, u))).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+                let c = tinted(vars.apply(&cfg0, u));
+                let mut r: Vec<f64> = prob.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+                prob.swap_errors(&c, &mut r);
                 if reg > 0.0 {
                     r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
                 }
@@ -1088,7 +1165,7 @@ fn match_on_pool(
     // the denser set. Starts at no shaping, so it can only improve on the plain fit there.
     let dense = settings
         .hue_shape
-        .then(|| Problem::new(make_samples(dense_colours(&ring_space, &output)), output, scorer));
+        .then(|| Problem::new(make_samples(dense_colours(&ring_space, &output)), output, scorer).with_swaps(swap_set(dense_colours(&ring_space, &output))));
     let fit_shape = |cfg0: Config, freeze: &[String], dp: &Problem| -> Config {
         let mut c0 = cfg0;
         c0.hue_shape = Some(HueShape::default());
@@ -1099,6 +1176,7 @@ fn match_on_pool(
         let resid = |u: &[f64]| -> Vec<f64> {
             let c = tinted(vars.apply(&c0, u));
             let mut r: Vec<f64> = dp.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+            dp.swap_errors(&c, &mut r);
             if reg > 0.0 {
                 r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
             }
@@ -1173,6 +1251,7 @@ fn match_on_pool(
             let resid = |u: &[f64]| -> Vec<f64> {
                 let c = tinted(vars.apply(&c0, u));
                 let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
+                p.swap_errors(&c, &mut r);
                 noise_resid(&c, &mut r);
                 let d = OpenDrt::new(&c);
                 let blocks: Vec<&[[f32; 3]]> = pts.chunks(256).collect();
@@ -1307,7 +1386,7 @@ fn match_on_pool(
     let xyzs = |v: &[Vec3]| v.iter().flat_map(|x| [x.x, x.y, x.z]).collect::<Vec<_>>().into_iter();
     let layer_key = |step: &str| {
         Key::new(step)
-            .of(&(input, ring_space, output, scorer))
+            .of(&(input, ring_space, output, scorer, settings.any_tonescale))
             .numbers(noise_ref.iter().chain(&grid_ref).flat_map(|r| [r.0, r.1]))
             .numbers(xyzs(&noise_pts))
             .numbers(xyzs(&grid_pts))
@@ -1316,7 +1395,11 @@ fn match_on_pool(
     if settings.hue_layers && cfg.hue_shape.is_some() {
         let cams: Vec<Vec3> = hue_layers::training(&input, &ring_space, &output).into_iter().filter(|c| in_lut(c)).collect();
         let targets: Vec<Vec3> = cams.iter().map(|c| target(&input.encode(c))).collect();
+        let swaps: Vec<(usize, usize, Vec3)> =
+            cams.iter().enumerate().filter_map(|(i, c)| Some((tone_of(i), i, shown_under(tone_of(i), &(cam_to_xyz * c))?))).collect();
         let layers = LayerFit {
+            swaps: &swaps,
+            swap_weight,
             cfg,
             frozen: &frozen,
             input,
@@ -1408,6 +1491,13 @@ fn match_on_pool(
     let stock = prob.score(&stock_cfg);
     let best_preset = prob.score(&tinted(preset_config(&base, l, t, c, grey0)));
     let fitted = prob.score(&cfg);
+    // Every training colour under every stock tonescale.
+    let colours: Vec<Vec3> = training_colours(&ring_space, &output).into_iter().filter(|c| !c.2 && (to_cam * c.0).min() >= -1e-9).map(|c| c.0).collect();
+    let tonescales = parallel_map(&(1..=tones.len()).collect::<Vec<_>>(), |&t| {
+        let (di, want): (Vec<_>, Vec<_>) = colours.iter().filter_map(|x| Some((to_di(x), shown_under(t, x)?))).unzip();
+        let e = OpenDrt::new(&with_tone(&cfg, t)).apply_all(&di).into_iter().zip(&want).map(|(o, w)| scorer.delta(&prob.display_xyz(o), w)).sum::<f64>();
+        (TONESCALE_PRESET_LABELS[t].to_string(), e / di.len().max(1) as f64)
+    });
     let drt = OpenDrt::new(&cfg);
     let white = axis.white().map(|(stops, xyz)| {
         let o = drt.apply(to_di(&(whites::D65.to_xyz() * (0.18 * 2f64.powf(stops)))));
@@ -1462,6 +1552,7 @@ fn match_on_pool(
         stock,
         best_preset,
         fitted,
+        tonescales,
         samples_used,
         samples_total,
         // Not the one the display decides.
@@ -1667,11 +1758,15 @@ mod tests {
             Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let s = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, ..MatchSettings::default() };
+        let s = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, any_tonescale: false, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
         assert_eq!((m.start.look, m.start.tonescale, m.start.creative_white), (2, 9, 2), "{}", m.start.description);
         assert!(m.best_preset.mean < 0.05, "preset itself: {:?}", m.best_preset);
         assert!(m.fitted.mean <= m.best_preset.mean + 1e-6, "{:?}", m.fitted);
+        // Held under the other tonescales too, where the LUT's colour isn't exactly what OpenDRT
+        // itself makes of the look, the match with its own stays close.
+        let held = match_opendrt(&lut, None, input, rec709(), &MatchSettings { any_tonescale: true, ..s.clone() }).unwrap();
+        assert!(held.fitted.mean < 0.4, "{:?}", held.fitted);
         assert!((m.config.grey_nits - 12.0).abs() < 0.05, "grey {}", m.config.grey_nits);
         assert!(m.safety.ok(), "{:?}", m.safety);
         // The same transform renders noise as the "LUT" does.
@@ -1696,7 +1791,7 @@ mod tests {
             out.encode(&(Vec3::new(lin.x * t, lin.y * 1.01, lin.z / t).map(|v| v.min(1.0)) * out.peak_nits()))
         });
         let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
-        let on = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, ..MatchSettings::default() };
+        let on = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, any_tonescale: false, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &on).unwrap();
         let off = match_opendrt(&lut, None, input, rec709(), &MatchSettings { tone_tint: false, ..on.clone() }).unwrap();
         assert!(m.config.tone_tint.is_some() && off.config.tone_tint.is_none());
@@ -1747,7 +1842,7 @@ mod tests {
             let (a, b) = (white(*got), white(known));
             assert!((a.0 - b.0).hypot(a.1 - b.1) < 0.0015, "point {j}: {a:?} vs {b:?}");
         }
-        let s = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, ..MatchSettings::default() };
+        let s = MatchSettings { max_iterations: 20, starts: 1, hue_layers: false, any_tonescale: false, ..MatchSettings::default() };
         let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
         assert!(m.fitted.mean < 0.3 && m.fitted.gray_mean < 0.2, "{:?}", m.fitted);
     }
@@ -1835,6 +1930,35 @@ mod tests {
         // Another output is another match.
         let p3 = OutputSpace::new(DisplayGamut::P3D65, rec709().transfer);
         assert!(match_opendrt(&lut, None, input, p3, &quiet).unwrap().reused.is_empty());
+    }
+
+    /// The look keeps its colour when the tonescale is swapped, at little cost with its own (D69).
+    #[test]
+    fn looks_hold_under_other_tonescales() {
+        let mut want = Config::from_presets(&Presets { look: 3, ..Presets::default() }).unwrap();
+        // A tonescale far from the stock ones, on a shaped look.
+        want.look.tn_con = 1.9;
+        want.look.tn_toe = 0.06;
+        want.look.tn_hcon_enable = 1.0;
+        want.look.tn_hcon = -0.6;
+        let mut hs = HueShape::default();
+        hs.c[0][1] = [0.12, 0.05, 0.0];
+        want.hue_shape = Some(hs);
+        let drt = OpenDrt::new(&want);
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let on = MatchSettings { max_iterations: 30, starts: 1, hue_layers: false, ..MatchSettings::default() };
+        let run = |s: &MatchSettings| match_opendrt(&lut, None, input, rec709(), s).unwrap();
+        let (held, own) = (run(&on), run(&MatchSettings { any_tonescale: false, ..on.clone() }));
+        let mean = |m: &OpenDrtMatch| m.tonescales.iter().map(|t| t.1).sum::<f64>() / m.tonescales.len() as f64;
+        eprintln!("held {:.2} / {:.2}, own only {:.2} / {:.2}", held.fitted.mean, mean(&held), own.fitted.mean, mean(&own));
+        assert_eq!(held.tonescales.len(), 13);
+        assert!(mean(&held) < 0.9 * mean(&own), "{} vs {}", mean(&held), mean(&own));
+        assert!(held.fitted.mean < own.fitted.mean + 0.6);
+        assert!(held.safety.ok(), "{:?}", held.safety);
     }
 
     /// A "LUT" that is a preset with a per-hue saturation and hue twist OpenDRT's own

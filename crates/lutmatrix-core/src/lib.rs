@@ -21,6 +21,7 @@ pub mod opendrt_match;
 pub mod preset_store;
 pub mod sample;
 pub mod spaces;
+mod tone_swap;
 mod work;
 
 /// The app version, defined once in the workspace `Cargo.toml`.

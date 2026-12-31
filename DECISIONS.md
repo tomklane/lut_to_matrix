@@ -1252,3 +1252,34 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
   1.8–4.9× as fast on two cores.
 - Four LUTs, mean ΔE2000 (noisiest colour) 0.22.0 → now: 1.07 (1.24×) → 0.82 (1.25×), 0.93
   (1.20×) → 0.97 (1.25×), 0.89 (1.24×) → 0.80 (1.19×), 1.63 → 1.50 (1.24×).
+
+## D69 — Looks hold under other tonescales (user report 2026-12-31)
+- Reported: presets of two nearly identical negative + print combinations matched alike, but with
+  the Umbra tonescale their saturation differed a lot.
+- Cause: OpenDRT's saturation controls work on its tonescale's internal level, and different
+  slider values give nearly the same tone curve (contrast 1.67 with a toe, or 2.0 without and a
+  strong *Contrast High*). The look values make up for whichever was found. Swap the
+  tonescale and the two compensations part ways. The LUT says nothing about it, so nothing in the
+  fit held it. Measured on that pair with Umbra: from −3 to −1 stops one preset gave muted colours up to 35% less
+  saturation than the other, where the LUTs themselves differ by 5–10% the other way.
+- **Target** (`tone_swap.rs`): under a tonescale T, a colour should look as the LUT shows it at
+  the exposure where the LUT's grays are as bright as T makes them. Grays are exactly T's; with the
+  LUT's own curve nothing changes; it doesn't depend on the preset, so similar LUTs get similar
+  targets. Level: OpenDRT's norm in the Standard look's rendering space.
+- Considered: keeping chromaticity at the same scene exposure (highlights raised by T would have
+  to stay saturated, against OpenDRT and film both); pinning down the tonescale's sliders (would
+  make similar LUTs similar, but leaves each wrong).
+- **Fit:** every stage but TPS3D also gets each training colour under one of the 13 stock
+  tonescales, spread evenly, weight 1. Needed in the first stages too: they choose the tonescale,
+  and with the terms in Film Layers alone a quarter to a third of the gain was lost.
+- Results, three such pairs (own tonescale off → on): disagreement between a pair's saturation
+  ratio and its LUTs' under Umbra, 95th percentile of colours: 27% → 12%, 19% → 21%, 41% → 13%;
+  mean over all 13 tonescales 27% → 10%, 19% → 14%, 22% → 9%. Mean ΔE2000 with their own
+  tonescale 1.43/1.50 → 1.32/1.42, 1.34/1.28 → 1.11/1.27, 1.09/1.06 → 1.08/1.10.
+- Four other LUTs: under the 13 tonescales 1.87–2.50 → 1.28–1.56; with their own 0.82 → 1.00,
+  0.97 → 1.16, 1.72 → 1.99, 1.50 → 1.56. That cost is why it is a setting.
+- Weights 0.5 to 1.5 trade one for the other smoothly, within the scatter of single fits.
+- TPS3D is fitted to the LUT's own tonescale only and gives back part of the gain (1.64 against
+  1.19 on one LUT at weight 1.5, 2.01 without holding).
+- Found on the way: folds at Amounts 0.25 and 0.75 were checked at the end but not worked against,
+  so a fit could be thrown away for one. They are now scanned and penalised like the others.
