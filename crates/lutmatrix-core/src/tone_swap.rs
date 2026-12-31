@@ -47,6 +47,11 @@ impl ToneCurve {
         ToneCurve::new(|x| Some(code_nits(output, d.apply(to_di(x)))))
     }
 
+    /// The points at whole ¼ stops within ±`limit`.
+    pub(crate) fn quarters(&self, limit: f64) -> Vec<(f64, f64)> {
+        self.0.iter().filter(|p| p.0.abs() <= limit && (4.0 * p.0).fract() == 0.0).copied().collect()
+    }
+
     fn at(&self, stops: f64) -> f64 {
         let c = &self.0;
         let i = c.partition_point(|p| p.0 < stops).clamp(1, c.len() - 1);

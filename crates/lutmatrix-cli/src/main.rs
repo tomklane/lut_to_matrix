@@ -523,7 +523,7 @@ fn print_match(m: &OpenDrtMatch) {
     println!("  {:<15} {}", "Input", m.input.name());
     println!("  {:<15} {}", "Output", m.output.name());
     println!("  {:<15} {} of {} inside the LUT's input range", "Samples", m.samples_used, m.samples_total);
-    println!("  {:<15} {} (weighted {:.2})", "Start", m.start.description, m.start.score);
+    println!("  {:<15} {} (weighted {:.2})", "Closest preset", m.start.description, m.start.score);
     println!("  {:<15} {} mean / p95 / max   gray axis", "Error", m.metric.label());
     for (name, s) in [("stock", &m.stock), ("best preset", &m.best_preset), ("fitted", &m.fitted)] {
         println!("  {:<15}   {name:<12} {:.2} / {:.2} / {:.2}   {:.2}", "", s.mean, s.p95, s.max, s.gray_mean);

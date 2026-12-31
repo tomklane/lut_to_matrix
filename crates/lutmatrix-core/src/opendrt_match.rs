@@ -7,7 +7,8 @@
 //!
 //! 1. Search every look × tonescale preset × creative white (D65/D75/D60) with the
 //!    Display Grey Luminance matched to the LUT's middle gray.
-//! 2. Refine the best few starts with bounded Levenberg–Marquardt over every look
+//! 2. Fit the tonescale to the LUT's grays (D70), then refine the looks that go best with it,
+//!    with bounded Levenberg–Marquardt over every look
 //!    parameter (slider ranges as bounds) plus the grey level. Modules a preset has off
 //!    are switched on at zero strength so the optimiser can use them.
 //!    With Tone Tint on (default, D50) the LUT's gray-axis tint is carried by a Tone Tint
@@ -21,7 +22,7 @@ use std::time::Instant;
 
 use lutmatrix_opendrt::tables::{CWP_LABELS, LOOK_PRESET_LABELS, TONESCALE_PRESET_LABELS};
 use lutmatrix_opendrt::{
-    Config, HueShape, DisplayGamut as DrtGamut, Eotf, Kind, LookParams, OpenDrt, Presets, ToneTint, TONE_TINT_LO,
+    Config, HueShape, DisplayGamut as DrtGamut, Eotf, Kind, LookParams, OpenDrt, Presets, ToneParams, ToneTint, TONE_TINT_LO,
 };
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ use crate::lut::{Interpolation, Transform};
 use crate::math::{whites, Mat3, Vec3};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::curves::{di_decode, di_encode};
+use crate::tone_first::{self, First};
 use crate::tone_swap::{self, ToneCurve};
 use crate::work::{parallel_map, remember, render, with_threads, Key};
 use crate::spaces::{davinci, CameraSpaceId, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
@@ -131,7 +133,7 @@ impl Default for MatchSettings {
     }
 }
 
-/// Where the refinement started.
+/// The stock preset closest to the LUT.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Start {
     pub look: usize,
@@ -743,6 +745,9 @@ pub fn fit_tone_tint(cfg: &Config, grays: &[(f64, Vec3)]) -> Option<ToneTint> {
 const SWAP_WEIGHT: f64 = 1.0;
 const GREY_MIN: f64 = 3.0;
 const GREY_MAX: f64 = 25.0;
+const GREY: (f64, f64) = (GREY_MIN, GREY_MAX);
+/// A LUT this close (weighted mean error) to a stock preset is that preset.
+const STOCK_LIKE: f64 = 0.3;
 
 /// (look, tonescale, creative white) of a stock preset.
 type PresetId = (usize, usize, usize);
@@ -1071,12 +1076,39 @@ fn match_on_pool(
         starts
     });
 
-    let plain_fit = |freeze: &[String]| -> (Config, (f64, PresetId)) {
+    // The tonescale first, from the grays alone (D70); then the looks that go best with it. Not
+    // for a LUT that is a stock preset, or with the tonescale frozen.
+    let stock_like = starts.first().is_some_and(|s| s.0 < STOCK_LIKE);
+    let first: Option<First> = (!stock_like && !settings.freeze.iter().any(|f| f.starts_with("tn") || f == "grey"))
+        .then(|| tone_first::fit(&base, &own_tone.quarters(7.0), (grey0 as f64, GREY), &output, &scorer));
+    let with_first = |c: Config| -> Config {
+        let Some(f) = &first else { return c };
+        let mut c = c;
+        ToneParams::from_look(&f.cfg.look).apply_to(&mut c.look);
+        c.grey_nits = f.cfg.grey_nits;
+        c
+    };
+    let hold = |c: &Config, r: &mut Vec<f64>| {
+        if let Some(f) = &first {
+            tone_first::hold(c, f, GREY, r);
+        }
+    };
+    let looks: Vec<(f64, PresetId)> = if first.is_some() {
+        let ids: Vec<PresetId> = (0..LOOK_PRESET_LABELS.len()).flat_map(|l| whites.iter().map(move |c| (l, 0, *c))).collect();
+        let e = parallel_map(&ids, |&(l, t, c)| prob.weighted(&tinted(with_first(preset_config(&base, l, t, c, grey0)))));
+        let mut v: Vec<(f64, PresetId)> = e.into_iter().zip(ids).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.truncate(settings.starts.max(1));
+        v
+    } else {
+        starts.clone()
+    };
+    let plain_fit = |freeze: &[String]| -> Config {
         let vars = Vars::new(freeze);
-        let mut best: Option<(f64, Config, (f64, PresetId))> = None;
-        for st in &starts {
+        let mut best: Option<(f64, Config)> = None;
+        for st in &looks {
             let (l, t, c) = st.1;
-            let mut cfg0 = preset_config(&base, l, t, c, grey0);
+            let mut cfg0 = with_first(preset_config(&base, l, t, c, grey0));
             for (en, strengths) in NEUTRAL {
                 if cfg0.look.get(en) == Some(0.0) {
                     cfg0.look.set(en, 1.0);
@@ -1092,6 +1124,7 @@ fn match_on_pool(
                 let c = tinted(vars.apply(&cfg0, u));
                 let mut r: Vec<f64> = prob.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
                 prob.swap_errors(&c, &mut r);
+                hold(&c, &mut r);
                 if reg > 0.0 {
                     r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
                 }
@@ -1101,15 +1134,14 @@ fn match_on_pool(
             let cfg = tinted(vars.apply(&cfg0, &u));
             let s = prob.weighted(&cfg);
             if best.as_ref().is_none_or(|b| s < b.0) {
-                best = Some((s, cfg, *st));
+                best = Some((s, cfg));
             }
         }
-        let b = best.expect("at least one start");
-        (b.1, b.2)
+        best.expect("at least one start").1
     };
     let solver = (settings.regularization, settings.max_iterations);
     let fit = |freeze: &[String], reused: &mut Vec<String>| {
-        let (r, again) = remember(plain_key.clone().of(&(freeze, solver)), || plain_fit(freeze));
+        let (r, again) = remember(plain_key.clone().of(&(freeze, solver, &first)), || plain_fit(freeze));
         if again {
             reused.push("look values".into());
         }
@@ -1177,6 +1209,7 @@ fn match_on_pool(
             let c = tinted(vars.apply(&c0, u));
             let mut r: Vec<f64> = dp.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
             dp.swap_errors(&c, &mut r);
+            hold(&c, &mut r);
             if reg > 0.0 {
                 r.extend(u.iter().zip(&u0).map(|(a, b)| reg * (a - b)));
             }
@@ -1195,7 +1228,7 @@ fn match_on_pool(
     });
     let shape_fit = |cfg0: Config, freeze: &[String], reused: &mut Vec<String>| -> Config {
         let (Some(dp), Some(key)) = (&dense, &shape_key) else { return cfg0 };
-        let (c, again) = remember(key.clone().of(&(cfg0, freeze)), || fit_shape(cfg0, freeze, dp));
+        let (c, again) = remember(key.clone().of(&(cfg0, freeze, &first)), || fit_shape(cfg0, freeze, dp));
         if again {
             reused.push("Hue Shaping".into());
         }
@@ -1252,6 +1285,7 @@ fn match_on_pool(
                 let c = tinted(vars.apply(&c0, u));
                 let mut r: Vec<f64> = p.errors(&c).iter().zip(&sqrt_w).map(|(e, w)| e * w).collect();
                 p.swap_errors(&c, &mut r);
+                hold(&c, &mut r);
                 noise_resid(&c, &mut r);
                 let d = OpenDrt::new(&c);
                 let blocks: Vec<&[[f32; 3]]> = pts.chunks(256).collect();
@@ -1335,7 +1369,7 @@ fn match_on_pool(
             _ => plain_key.clone().of(&("guard", solver)),
         };
         let key = k
-            .of(&(cfg0, freeze, settings.fold_guard, cap, ring_space))
+            .of(&(cfg0, freeze, &first, settings.fold_guard, cap, ring_space))
             .numbers(grid_ref.iter().filter(|_| cap.is_some()).flat_map(|r| [r.0, r.1]));
         let (c, again) = remember(key, || guard(cfg0, freeze));
         if again {
@@ -1370,7 +1404,7 @@ fn match_on_pool(
     if dgamut == DrtGamut::P3D60 {
         frozen.push("cwp_lm".into());
     }
-    let (mut cfg, mut start) = fit(&frozen, &mut reused);
+    let mut cfg = fit(&frozen, &mut reused);
     cfg = finish(cfg, &frozen, &mut notes, &mut reused);
     let mut safety = safety_checks(&cfg, &ring_space, &output);
     if !safety.reversals.is_empty() && settings.auto_freeze_brilliance && !frozen.iter().any(|f| f == "brl") {
@@ -1379,7 +1413,7 @@ fn match_on_pool(
             safety.reversals.len()
         ));
         frozen.push("brl".into());
-        (cfg, start) = fit(&frozen, &mut reused);
+        cfg = fit(&frozen, &mut reused);
         cfg = finish(cfg, &frozen, &mut notes, &mut reused);
         safety = safety_checks(&cfg, &ring_space, &output);
     }
@@ -1486,7 +1520,7 @@ fn match_on_pool(
         ));
     }
 
-    let (l, t, c) = start.1;
+    let (score, (l, t, c)) = starts[0];
     let stock_cfg = preset_config(&base, 0, 11, 2, 10.0);
     let stock = prob.score(&stock_cfg);
     let best_preset = prob.score(&tinted(preset_config(&base, l, t, c, grey0)));
@@ -1548,7 +1582,7 @@ fn match_on_pool(
         output,
         metric,
         config: cfg,
-        start: Start { look: l, tonescale: t, creative_white: c, description: describe(l, t, c), score: start.0 },
+        start: Start { look: l, tonescale: t, creative_white: c, description: describe(l, t, c), score },
         stock,
         best_preset,
         fitted,
