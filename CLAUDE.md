@@ -32,6 +32,7 @@ crates/lutmatrix-core      all colour math, LUT I/O, fitting, DCTL generation. N
                            Hue Shaping, D52) to a LUT
   src/hue_layers.rs        fit Hue Shaping's film layers + polynomials (D57), jointly with the
                            look values, with artifact limits
+  src/tone_first.rs        the tonescale, fitted to the LUT's grays before the look (D70)
   src/tone_swap.rs         what a LUT's colours should be under another tonescale (D69)
   src/work.rs              sharing work between cores; steps remembered between matches (D65).
                            A setting a step reads must be in that step's Key

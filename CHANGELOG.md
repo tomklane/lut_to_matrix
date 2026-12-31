@@ -6,6 +6,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-31
+
+### Changed
+- **OpenDRT matches fit the tonescale first** (DECISIONS D70), to the LUT's grays, bringing in its
+  controls in a fixed order and always from the same start: middle gray, Contrast and Shoulder
+  Clip; Toe and Offset; Contrast Low; Contrast High. The look is fitted on top and can only nudge
+  it. Nearly identical LUTs now get nearly identical tonescale settings, where they could end at
+  opposite ends of a slider. How closely LUTs are matched is the same on average.
+- "Best preset" in the result is always the stock preset closest to the LUT.
+- Presets fitted before are unchanged; fit again for the new result.
+
 ## [0.24.0] - 2026-12-31
 
 ### Added

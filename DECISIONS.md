@@ -1283,3 +1283,32 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
   1.19 on one LUT at weight 1.5, 2.01 without holding).
 - Found on the way: folds at Amounts 0.25 and 0.75 were checked at the end but not worked against,
   so a fit could be thrown away for one. They are now scanned and penalised like the others.
+
+## D70 — The tonescale is fitted first (user request 2026-12-31)
+- "Would it make sense that the fit has an order of operations for the tone curve so that the
+  end result settings are more consistent." OpenDRT's tonescale controls overlap, and the fit of
+  tonescale and look together started from whichever stock presets were closest. Two nearly
+  identical LUTs ended with Shoulder Clip 1.0 and 0.0, Contrast High +1.0 and −1.0.
+- **Order** (`tone_first.rs`): Display Grey Luminance (from its measured value), Contrast and
+  Shoulder Clip; Toe and Offset; Contrast Low; Contrast High. Each step fits the ones before it
+  again, since an early control otherwise takes over a later one's job. Fixed start: the Standard
+  look's tonescale with both contrast stages neutral. Every control is pulled lightly to it.
+- **Target:** the displayed luminance of grays from −7 to +7 stops, in ΔE, and the curve's slope.
+  Without the slope the deepest shadows (L* under 1, invisible) could be twice as steep as the
+  LUT's; that is twice the noise, and the look fit then bent colours trying to remove it.
+- Tried: leaving out a step that helps too little. It put one of two near-twins on each side of
+  the threshold (a toe or none). The pull does the same job without a jump.
+- Tried: freezing the tonescale for the look fit. Colours were then up to 1.8 times as far off on some
+  LUTs: OpenDRT's saturation follows its tonescale's level. So the look fit may move it,
+  against a **hold** (40 ΔE per slider range, over the whole sample set). A hold of 10 let one
+  pair drift 22% apart; at 40 the most is 12%.
+- The hold loosens smoothly when the grays can't be followed (error over 0.5), as for a LUT with
+  a log output, whose curve no OpenDRT tonescale has.
+- Not used for a LUT within 0.3 ΔE of a stock preset (it gets that preset back), or when `freeze`
+  names the tonescale or gray.
+- Results: largest difference between a pair's settings, in % of a slider's range, over three
+  pairs of near-twins: 100, 82, 50 → 9, 12, 5. Mean ΔE2000 over ten LUTs 1.29 → 1.28 (each within
+  −0.27…+0.13). Nine LUTs not used for tuning: eight within −0.10…+0.07; the ninth, with a log
+  output, led to the loosening above.
+- It doesn't make *look* values agree. How a pair's saturation compares under other tonescales
+  (D69) got better for one pair, worse for one and stayed for one, within the scatter of fits.
