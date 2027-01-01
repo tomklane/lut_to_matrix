@@ -19,6 +19,7 @@ pub mod lut;
 pub mod math;
 pub mod opendrt_match;
 pub mod preset_store;
+pub mod refit;
 pub mod sample;
 pub mod spaces;
 mod tone_first;

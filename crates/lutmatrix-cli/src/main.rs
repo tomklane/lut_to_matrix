@@ -14,6 +14,8 @@ use lutmatrix_core::lut::Lut;
 use lutmatrix_core::math::{Cat, Mat3};
 use lutmatrix_core::opendrt_match::{match_opendrt, MatchSettings, OpenDrtMatch};
 use lutmatrix_core::preset_store::{import_file, PresetStore, StoredPreset};
+use lutmatrix_core::film::StockNames;
+use lutmatrix_core::refit::{self, Found, LutCache, LutIndex, OpenedSource, PresetSource, SaveAs};
 use lutmatrix_core::sample::{GrayAnchor, Settings, WhiteMode};
 use lutmatrix_core::spaces::{CameraSpaceId, CineonGamut, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
 use lutmatrix_opendrt::writer::lut_match_dctl;
@@ -284,6 +286,23 @@ enum OdrtCmd {
     /// Manage your local preset library.
     #[command(subcommand)]
     Presets(PresetCmd),
+    /// Fit saved presets again with this version, from the LUT files they were fitted to, and
+    /// compare old and new. Nothing is saved without --replace or --copy.
+    Refit {
+        /// Folders to look for LUT files in, by name (for presets that don't know where theirs are).
+        #[arg(long = "folder", value_name = "DIR")]
+        folders: Vec<PathBuf>,
+        /// Presets to fit again (default: all).
+        #[arg(long = "preset", value_name = "NAME")]
+        presets: Vec<String>,
+        /// Replace each preset, keeping its name and place in the menu. The old one is kept in
+        /// opendrt-presets-replaced.
+        #[arg(long, conflicts_with = "copy")]
+        replace: bool,
+        /// Save each as a new preset beside the old one.
+        #[arg(long)]
+        copy: bool,
+    },
     /// Write OpenDRT (the bundled v1.1.0.1 DCTL) with presets from your library added as
     /// Look Presets, plus a P3-D65 2.6 power Display Encoding Preset.
     Build {
@@ -632,6 +651,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
     let feed = a.print_input.as_deref().map(|s| parse_id::<FeedKind>(s, "print input")).transpose()?;
     let cineon_gamut = a.cineon_gamut.as_deref().map(|s| parse_id::<CineonGamut>(s, "Cineon gamut")).transpose()?.unwrap_or_default();
     let file = |p: &PathBuf| p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let full = |p: &PathBuf| full_path(p);
     // Every LUT is measured; given lists keep the stage they were given as.
     let mut loaded: Vec<(PathBuf, Stage, Lut)> = Vec::new();
     for (list, forced) in
@@ -667,12 +687,12 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         let name = lists[stage as usize].next().expect("one name per LUT");
         let (input, output, _) = spaces.resolve(&lut)?;
         match stage {
-            Stage::Negative => negatives.push(Negative { name, file: file(&p), lut, input }),
+            Stage::Negative => negatives.push(Negative { name, file: file(&p), path: full(&p), lut, input }),
             Stage::Print => {
                 let kind = feed.or_else(|| detect_feed(&lut, &p.to_string_lossy())).unwrap_or_default();
-                prints.push(Print { name, file: file(&p), lut, output, feed: Feed { kind, cineon_gamut } });
+                prints.push(Print { name, file: file(&p), path: full(&p), lut, output, feed: Feed { kind, cineon_gamut } });
             }
-            Stage::Full => fulls.push(Full { name, file: file(&p), lut, input, output }),
+            Stage::Full => fulls.push(Full { name, file: file(&p), path: full(&p), lut, input, output }),
         }
     }
     if prints.is_empty() && fulls.is_empty() {
@@ -746,6 +766,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
         }
         if let (Some(store), Some(m)) = (&store, &r.result) {
             match StoredPreset::from_match(m, Some(&r.name))
+                .map(|p| StoredPreset { luts: r.luts.clone(), ..p })
                 .map_err(|e| e.to_string())
                 .and_then(|p| store.save(&p, a.replace).map_err(|e| e.to_string()))
             {
@@ -760,6 +781,62 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
     let csv_path = a.out.join("batch.csv");
     std::fs::write(&csv_path, batch::csv(&results)).map_err(|e| format!("{}: {e}", csv_path.display()))?;
     println!("wrote {} and {} pair report(s) to {}", csv_path.display(), results.len(), a.out.display());
+    Ok(())
+}
+
+/// The path as presets remember it: whole, so it works from any folder.
+fn full_path(p: &std::path::Path) -> String {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned()
+}
+
+/// Fits presets again from their LUTs; see `opendrt refit`.
+fn run_refit(store: &PresetStore, folders: &[PathBuf], only: &[String], how: Option<SaveAs>) -> Result<(), String> {
+    let (all, _) = store.list().map_err(|e| e.to_string())?;
+    let presets = if only.is_empty() { all } else { only.iter().map(|n| store.get(n).map_err(|e| e.to_string())).collect::<Result<_, _>>()? };
+    let index = LutIndex::scan(folders);
+    let names = StockNames::default_path().map(|p| StockNames::load(&p).unwrap_or_default()).unwrap_or_default();
+    let batches = store.dir().with_file_name("batches");
+    let settings = MatchSettings::default();
+    let mut cache = LutCache::default();
+    let mut done: std::collections::HashMap<String, OpenDrtMatch> = Default::default();
+    for p in &presets {
+        let source = match refit::find(p, &index, &names, Some(&batches), &mut cache) {
+            Found::Yes { source, .. } => source,
+            Found::Different { source } => {
+                println!("{:<44} skipped: {} isn't the LUT it was fitted to (its grays differ)", p.name, source.luts.last().map_or("", |l| &l.path));
+                continue;
+            }
+            Found::Missing => {
+                println!("{:<44} skipped: LUT not found; add its folder with --folder", p.name);
+                continue;
+            }
+            Found::Never(why) => {
+                println!("{:<44} skipped: {why}", p.name);
+                continue;
+            }
+        };
+        let t = OpenedSource::open(&source, &mut cache)?;
+        let was = refit::measure_saved(p, &source, &t, &settings).map_err(|e| e.to_string())?;
+        let m = match done.get(&source.key()) {
+            Some(m) => m.clone(),
+            None => refit::refit(p, &source, &t, &settings).map_err(|e| e.to_string())?,
+        };
+        println!(
+            "{:<44} {} {:.2} → {:.2}  (95%: {:.2} → {:.2}, {:.0} s)  {}",
+            p.name,
+            m.metric.label(),
+            was.score.mean,
+            m.fitted.mean,
+            was.score.p95,
+            m.fitted.p95,
+            m.seconds,
+            source.luts.iter().map(|l| l.path.rsplit(['/', '\\']).next().unwrap_or("")).collect::<Vec<_>>().join(" + ")
+        );
+        if let Some(how) = how {
+            println!("  saved as '{}'", refit::save(store, &p.name, &m, &source, how).map_err(|e| e.to_string())?);
+        }
+        done.insert(source.key(), m);
+    }
     Ok(())
 }
 
@@ -835,13 +912,18 @@ fn run_opendrt(args: OdrtArgs) -> Result<(), String> {
                 eprintln!("wrote {}", path.display());
             }
             if !no_save {
-                let p = StoredPreset::from_match(&m, Some(&preset_name)).map_err(|e| e.to_string())?;
+                let mut p = StoredPreset::from_match(&m, Some(&preset_name)).map_err(|e| e.to_string())?;
+                p.luts = Some(PresetSource::full(&full_path(&file), input, output));
                 let path = store.save(&p, replace).map_err(|e| e.to_string())?;
                 eprintln!("saved preset '{}' to {}", p.name, path.display());
             }
             Ok(())
         }
         OdrtCmd::Presets(cmd) => run_presets(&store, cmd),
+        OdrtCmd::Refit { folders, presets, replace, copy } => {
+            let how = if replace { Some(SaveAs::Replace) } else { copy.then_some(SaveAs::Copy) };
+            run_refit(&store, &folders, &presets, how)
+        }
         OdrtCmd::Build { presets, out, note } => {
             let (all, bad) = store.list().map_err(|e| e.to_string())?;
             for e in bad {
@@ -908,8 +990,7 @@ fn run_presets(store: &PresetStore, cmd: PresetCmd) -> Result<(), String> {
         }
         PresetCmd::Export { name, out } => {
             let p = store.get(&name).map_err(|e| e.to_string())?;
-            let body = serde_json::to_string_pretty(&p).unwrap() + "\n";
-            std::fs::write(&out, body).map_err(|e| format!("could not write {}: {e}", out.display()))?;
+            std::fs::write(&out, p.export_json()).map_err(|e| format!("could not write {}: {e}", out.display()))?;
             println!("wrote {}", out.display());
         }
     }

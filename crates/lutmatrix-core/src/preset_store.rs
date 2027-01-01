@@ -19,6 +19,7 @@ use thiserror::Error;
 
 use crate::chart::odrt::OdrtChartFit;
 use crate::opendrt_match::OpenDrtMatch;
+use crate::refit::PresetSource;
 
 const FORMAT: &str = "lutmatrix-opendrt-preset";
 const FORMAT_VERSION: u32 = 1;
@@ -52,8 +53,14 @@ pub struct StoredPreset {
     pub name: String,
     /// Milliseconds since 1970 (UTC); orders the presets in the Look Preset menu.
     pub created_unix_ms: u64,
+    /// When it was last replaced by a newer fit, which keeps its place in the menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_unix_ms: Option<u64>,
     /// The LUT it was fitted to (file name).
     pub source_lut: String,
+    /// The LUT files (D74); none for presets saved before 0.28 or fitted to a chart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luts: Option<PresetSource>,
     pub look: LookParams,
     /// Fitted Display Grey Luminance, nits.
     pub grey_nits: f32,
@@ -77,6 +84,12 @@ fn now_unix() -> u64 {
 }
 
 impl StoredPreset {
+    /// The file to hand to someone else: all but where the LUTs are on this computer.
+    pub fn export_json(&self) -> String {
+        let p = StoredPreset { luts: None, ..self.clone() };
+        serde_json::to_string_pretty(&p).expect("a preset serialises") + "\n"
+    }
+
     pub fn new(name: &str, source_lut: &str, look: LookParams, grey_nits: f32) -> Result<Self, StoreError> {
         let clean = sanitize_name(name);
         if clean.is_empty() {
@@ -87,7 +100,9 @@ impl StoredPreset {
             version: FORMAT_VERSION,
             name: clean,
             created_unix_ms: now_unix(),
+            updated_unix_ms: None,
             source_lut: source_lut.into(),
+            luts: None,
             look,
             grey_nits,
             tone_tint: None,
@@ -115,6 +130,11 @@ impl StoredPreset {
         p.hue_shape = m.config.hue_shape;
         p.report = Some(m.clone());
         Ok(p)
+    }
+
+    /// The day it was saved, or replaced by a newer fit.
+    pub fn saved_date(&self) -> String {
+        crate::dctl::date_utc((self.updated_unix_ms.unwrap_or(self.created_unix_ms) / 1000) as i64)
     }
 
     pub fn created_date(&self) -> String {
@@ -276,6 +296,7 @@ impl PresetStore {
             if !replace {
                 return Err(StoreError::Exists(p.name));
             }
+            p.updated_unix_ms = Some(p.updated_unix_ms.unwrap_or(p.created_unix_ms));
             p.created_unix_ms = old.created_unix_ms;
             self.remove(&old.name)?;
         }
@@ -286,6 +307,31 @@ impl PresetStore {
         std::fs::write(&tmp, body).map_err(io(&tmp))?;
         std::fs::rename(&tmp, &path).map_err(io(&path))?;
         Ok(path)
+    }
+
+    /// Keeps a copy of a preset about to be replaced, in `opendrt-presets-replaced` beside the
+    /// library; Import brings it back.
+    pub fn back_up(&self, name: &str) -> Result<PathBuf, StoreError> {
+        let p = self.get(name)?;
+        let dir = self.dir.with_file_name("opendrt-presets-replaced");
+        std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+        let stem = stem(&self.path_for(&p.name).to_string_lossy());
+        let path = dir.join(format!("{stem}-{}.json", now_unix()));
+        std::fs::write(&path, serde_json::to_string_pretty(&p).expect("serialisable") + "\n").map_err(io(&path))?;
+        Ok(path)
+    }
+
+    /// `name`, or the first of "name 2", "name 3" … that isn't taken.
+    pub fn free_name(&self, name: &str) -> Result<String, StoreError> {
+        let taken: std::collections::HashSet<String> = self.list()?.0.into_iter().map(|p| p.name.to_lowercase()).collect();
+        let base = sanitize_name(name);
+        let mut n = base.clone();
+        let mut k = 2;
+        while taken.contains(&n.to_lowercase()) {
+            n = format!("{base} {k}");
+            k += 1;
+        }
+        Ok(n)
     }
 
     pub fn remove(&self, name: &str) -> Result<(), StoreError> {

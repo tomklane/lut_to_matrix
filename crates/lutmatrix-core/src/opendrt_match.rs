@@ -1002,6 +1002,52 @@ pub fn match_opendrt(
     with_threads(settings.threads, || match_on_pool(lut, lut_name, input, output, settings))
 }
 
+/// A look as a preset keeps it, scored against a LUT like a new fit: the same training colours,
+/// metric and safety checks. `grey_nits` is the preset's, gray scale included.
+#[allow(clippy::too_many_arguments)]
+pub fn score_look(
+    lut: &dyn Transform,
+    input: InputSpace,
+    output: OutputSpace,
+    settings: &MatchSettings,
+    look: LookParams,
+    grey_nits: f32,
+    tone_tint: Option<ToneTint>,
+    hue_shape: Option<HueShape>,
+) -> Result<(Score, Safety), MatchError> {
+    with_threads(settings.threads, || {
+        let (display_gamut, eotf, peak_nits) = drt_display(&output)?;
+        let cfg = Config { display_gamut, eotf, peak_nits, surround: 0, clamp: true, look, grey_nits, tone_tint, hue_shape, ..Config::default() };
+        let ring_space = ring_space(&input, settings);
+        let to_cam = input.xyz_d65_to_rgb();
+        let disp = output.rgb_to_xyz();
+        let samples: Vec<_> = training_colours(&ring_space, &output)
+            .into_iter()
+            .filter_map(|(x, weight, gray)| {
+                let cam = to_cam * x;
+                let code = input.encode(&cam);
+                let target = || disp * output.decode(&lut.apply_rgb(&code, settings.interpolation));
+                (cam.min() >= -1e-9 && lut.in_domain_rgb(&code)).then(|| (to_di(&x), Sample { target: target(), weight, gray }))
+            })
+            .collect();
+        if samples.len() < 40 {
+            return Err(MatchError::TooFewSamples(samples.len()));
+        }
+        let metric = settings.metric.resolve(output.transfer.is_hdr());
+        let scorer = Scorer { metric, lab_white: whites::D65.to_xyz() * output.peak_nits() };
+        Ok((Problem::new(samples, output, scorer).score(&cfg), safety_checks(&cfg, &ring_space, &output)))
+    })
+}
+
+/// The camera gamut fits are trained and checked in.
+fn ring_space(input: &InputSpace, settings: &MatchSettings) -> InputSpace {
+    let id = settings.ring_gamut.unwrap_or(match input.id {
+        CameraSpaceId::Aces2065Ap0 => CameraSpaceId::ArriLogC3Awg3,
+        id => id,
+    });
+    InputSpace { id, ..*input }
+}
+
 fn match_on_pool(
     lut: &dyn Transform,
     lut_name: Option<String>,
@@ -1014,11 +1060,7 @@ fn match_on_pool(
     let base = Config { display_gamut: dgamut, eotf, peak_nits: peak, surround: 0, clamp: true, ..Config::default() };
 
     // Samples inside the camera gamut and the LUT's input domain.
-    let ring_id = settings.ring_gamut.unwrap_or(match input.id {
-        CameraSpaceId::Aces2065Ap0 => CameraSpaceId::ArriLogC3Awg3,
-        id => id,
-    });
-    let ring_space = InputSpace { id: ring_id, ..input };
+    let ring_space = ring_space(&input, settings);
     let colours = training_colours(&ring_space, &output);
     let to_cam = input.xyz_d65_to_rgb();
     let metric = settings.metric.resolve(output.transfer.is_hdr());
