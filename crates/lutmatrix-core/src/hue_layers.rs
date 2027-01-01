@@ -62,7 +62,7 @@ const W_OFF: f64 = 0.1;
 /// Weight of a gray (its colour is fixed by construction; the look must not move it).
 const W_GRAY: f64 = 2.0;
 /// Pull to the starting values, in unit ranges: everything but the polynomials; they.
-const PULL: (f64, f64) = (0.3, 1.5);
+const PULL: (f64, f64) = (3.0, 1.5);
 /// Errors above this ΔE count by their square root (colours beyond reach don't dominate).
 const FAR: f64 = 8.0;
 
@@ -97,6 +97,8 @@ pub(crate) struct LayerFit<'a> {
     pub swaps: &'a [(usize, usize, Vec3)],
     /// Weight of those against the LUT's own colours.
     pub swap_weight: f64,
+    /// Factor on the pull to the look it starts from (Smoothing, D71).
+    pub firm: f64,
     /// Camera colours for the noise limit, with the LUT's (brightness, colour) noise.
     pub noise_pts: &'a [Vec3],
     pub noise_ref: &'a [(f64, f64)],
@@ -362,7 +364,7 @@ impl LayerFit<'_> {
             let l = self.layers(vars, u);
             let mut rows: Vec<Sparse> = (0..n)
                 .map(|k| {
-                    let p = if k < np { PULL.0 } else { PULL.1 };
+                    let p = if k < np { PULL.0 * self.firm } else { PULL.1 };
                     (vec![(k, p)], p * (u[k] - u0[k]))
                 })
                 .collect();

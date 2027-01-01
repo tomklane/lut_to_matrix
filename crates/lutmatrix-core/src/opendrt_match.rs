@@ -7,8 +7,8 @@
 //!
 //! 1. Search every look × tonescale preset × creative white (D65/D75/D60) with the
 //!    Display Grey Luminance matched to the LUT's middle gray.
-//! 2. Fit the tonescale to the LUT's grays (D70), then refine the looks that go best with it,
-//!    with bounded Levenberg–Marquardt over every look
+//! 2. Fit the tonescale to the LUT's grays (D70), then refine the look from a fixed start
+//!    (D71), held lightly to it, with bounded Levenberg–Marquardt over every look
 //!    parameter (slider ranges as bounds) plus the grey level. Modules a preset has off
 //!    are switched on at zero strength so the optimiser can use them.
 //!    With Tone Tint on (default, D50) the LUT's gray-axis tint is carried by a Tone Tint
@@ -66,7 +66,7 @@ pub struct MatchSettings {
     pub regularization: f64,
     /// Levenberg–Marquardt iterations per start.
     pub max_iterations: usize,
-    /// Distinct (look, tonescale) starts to refine.
+    /// Distinct (look, tonescale) starts to refine, when the fixed start isn't used (D71).
     pub starts: usize,
     /// Creative whites tried in the search (OpenDRT index: 0 D93 … 2 D65 … 5 D50).
     pub creative_whites: Vec<usize>,
@@ -746,6 +746,8 @@ const SWAP_WEIGHT: f64 = 1.0;
 const GREY_MIN: f64 = 3.0;
 const GREY_MAX: f64 = 25.0;
 const GREY: (f64, f64) = (GREY_MIN, GREY_MAX);
+/// Weight of the look fits' hold on the look values, per slider range (D71).
+const LOOK_HOLD: f64 = 10.0;
 /// A LUT this close (weighted mean error) to a stock preset is that preset.
 const STOCK_LIKE: f64 = 0.3;
 
@@ -929,6 +931,36 @@ fn preset_config(base: &Config, look: usize, tonescale: usize, cwp: usize, grey:
     cfg
 }
 
+/// Modules a preset has off, switched on at zero strength so a fit can use them.
+fn neutral_modules(mut c: Config) -> Config {
+    for (en, strengths) in NEUTRAL {
+        if c.look.get(en) == Some(0.0) {
+            c.look.set(en, 1.0);
+            for s in strengths {
+                c.look.set(s, 0.0);
+            }
+        }
+    }
+    c
+}
+
+/// `like` with every look value (not the tonescale or creative white) the mean of the stock
+/// looks', modules a look has off counting as zero strength (D71).
+fn average_look(like: &LookParams) -> LookParams {
+    let stock: Vec<_> = (0..LOOK_PRESET_LABELS.len())
+        .filter_map(LookParams::preset)
+        .map(|look| neutral_modules(Config { look, ..Config::default() }).look.to_array())
+        .collect();
+    let mut a = like.to_array();
+    for (i, p) in LookParams::info().iter().enumerate().filter(|(_, p)| !p.name.starts_with("tn_") && !p.name.starts_with("cwp")) {
+        a[i] = match p.kind {
+            Kind::Float => stock.iter().map(|s| s[i]).sum::<f32>() / stock.len() as f32,
+            _ => 1.0,
+        };
+    }
+    LookParams::from_array(&a)
+}
+
 fn describe(look: usize, tonescale: usize, cwp: usize) -> String {
     let tone = if tonescale == 0 { "its own".to_string() } else { TONESCALE_PRESET_LABELS[tonescale].to_string() };
     format!("{} look + {} tonescale, creative white {}", LOOK_PRESET_LABELS[look], tone, CWP_LABELS[cwp + 1])
@@ -1076,45 +1108,48 @@ fn match_on_pool(
         starts
     });
 
-    // The tonescale first, from the grays alone (D70); then the looks that go best with it. Not
+    // The tonescale first, from the grays alone (D70); then the look on top. Not
     // for a LUT that is a stock preset, or with the tonescale frozen.
     let stock_like = starts.first().is_some_and(|s| s.0 < STOCK_LIKE);
     let first: Option<First> = (!stock_like && !settings.freeze.iter().any(|f| f.starts_with("tn") || f == "grey"))
         .then(|| tone_first::fit(&base, &own_tone.quarters(7.0), (grey0 as f64, GREY), &output, &scorer));
-    let with_first = |c: Config| -> Config {
-        let Some(f) = &first else { return c };
-        let mut c = c;
+    // Every look starts from the same place, and is held lightly to it (D71).
+    let home: Option<Config> = first.as_ref().map(|f| {
+        let mut c = preset_config(&base, 0, 0, starts[0].1 .2, f.cfg.grey_nits);
+        c.look = average_look(&c.look);
         ToneParams::from_look(&f.cfg.look).apply_to(&mut c.look);
-        c.grey_nits = f.cfg.grey_nits;
         c
-    };
+    });
+    // Smoothing holds the look tighter: Light three times, Strong seven.
+    let firm = 1.0 + 20.0 * settings.regularization.max(0.0);
     let hold = |c: &Config, r: &mut Vec<f64>| {
-        if let Some(f) = &first {
-            tone_first::hold(c, f, GREY, r);
+        let (Some(f), Some(h)) = (&first, &home) else { return };
+        tone_first::hold(c, f, GREY, r);
+        let w = LOOK_HOLD * firm;
+        let (a, b) = (c.look.to_array(), h.look.to_array());
+        for (i, p) in LookParams::info().iter().enumerate().filter(|(_, p)| p.kind == Kind::Float && !p.name.starts_with("tn_")) {
+            r.push(w * ((a[i] - b[i]) / (p.max - p.min)) as f64);
+        }
+        if let Some(hs) = &c.hue_shape {
+            r.extend(hs.to_vec().iter().zip(HueShape::bounds()).map(|(v, (lo, hi))| w * (v / (hi - lo)) as f64));
         }
     };
-    let looks: Vec<(f64, PresetId)> = if first.is_some() {
-        let ids: Vec<PresetId> = (0..LOOK_PRESET_LABELS.len()).flat_map(|l| whites.iter().map(move |c| (l, 0, *c))).collect();
-        let e = parallel_map(&ids, |&(l, t, c)| prob.weighted(&tinted(with_first(preset_config(&base, l, t, c, grey0)))));
-        let mut v: Vec<(f64, PresetId)> = e.into_iter().zip(ids).collect();
-        v.sort_by(|a, b| a.0.total_cmp(&b.0));
-        v.truncate(settings.starts.max(1));
-        v
-    } else {
-        starts.clone()
+    // Where the refinement starts: there, or from the closest presets.
+    let plain_starts: Vec<Config> = match &home {
+        Some(h) => vec![*h],
+        None => starts.iter().map(|&(_, (l, t, c))| neutral_modules(preset_config(&base, l, t, c, grey0))).collect(),
     };
     let plain_fit = |freeze: &[String]| -> Config {
         let vars = Vars::new(freeze);
         let mut best: Option<(f64, Config)> = None;
-        for st in &looks {
-            let (l, t, c) = st.1;
-            let mut cfg0 = with_first(preset_config(&base, l, t, c, grey0));
-            for (en, strengths) in NEUTRAL {
-                if cfg0.look.get(en) == Some(0.0) {
-                    cfg0.look.set(en, 1.0);
-                    for s in strengths {
-                        cfg0.look.set(s, 0.0);
-                    }
+        for &cfg0 in &plain_starts {
+            let mut cfg0 = cfg0;
+            if home.is_some() {
+                // Frozen values are the closest stock preset's.
+                let (l, t, c) = starts[0].1;
+                let stock = preset_config(&base, l, t, c, grey0).look;
+                for p in LookParams::info().iter().filter(|p| !p.name.starts_with("cwp") && freeze.iter().any(|f| p.name.starts_with(f.as_str()))) {
+                    cfg0.look.set(p.name, stock.get(p.name).unwrap_or(0.0));
                 }
             }
             let u0 = vars.to_unit(&cfg0);
@@ -1434,6 +1469,7 @@ fn match_on_pool(
         let layers = LayerFit {
             swaps: &swaps,
             swap_weight,
+            firm,
             cfg,
             frozen: &frozen,
             input,
@@ -1451,7 +1487,7 @@ fn match_on_pool(
             fold_grid: &fold_grid_pts,
             stock_roughness: safety.stock_roughness,
         };
-        let key = layer_key("film layers").of(&(cfg, &frozen, settings.hue_shape_noise, cap)).numbers(xyzs(&cams)).numbers(xyzs(&targets));
+        let key = layer_key("film layers").of(&(cfg, &frozen, settings.hue_shape_noise, cap, firm)).numbers(xyzs(&cams)).numbers(xyzs(&targets));
         let (r, again) = remember(key, || layers.fit());
         if again {
             reused.push("Film Layers".into());
@@ -1940,6 +1976,48 @@ mod tests {
         assert!(off.safety.folds > m.safety.folds);
         assert!(m.safety.folds <= m.safety.stock_folds, "{:?}", m.safety);
         assert!(m.fitted.mean < off.fitted.mean + 0.5, "the guard costs little: {:?} vs {:?}", m.fitted, off.fitted);
+    }
+
+    /// The fixed start is inside every slider's range, with every module on.
+    #[test]
+    fn average_look_is_a_look() {
+        let a = average_look(&LookParams::preset(0).unwrap()).to_array();
+        for (p, v) in LookParams::info().iter().zip(a) {
+            assert!(v >= p.min && v <= p.max, "{}: {v}", p.name);
+            if p.kind == Kind::Toggle && !p.name.starts_with("tn_") {
+                assert_eq!(v, 1.0, "{}", p.name);
+            }
+        }
+    }
+
+    /// LUTs that nearly match get settings that nearly match (D70, D71).
+    #[test]
+    fn near_twins_get_near_settings() {
+        let mut want = Config::from_presets(&Presets { look: 5, tonescale: 9, ..Presets::default() }).unwrap();
+        want.look.hc_r = 1.6;
+        want.look.brl_g = 1.0;
+        want.look.tn_con = 1.9;
+        let run = |gain: f64| {
+            let drt = OpenDrt::new(&want);
+            // The twin: a few percent more saturation in the picture going in.
+            let lut = FnTransform(move |c: &Vec3| {
+                let m = (c.x + c.y + c.z) / 3.0;
+                let o = drt.apply([c.x, c.y, c.z].map(|v| (m + gain * (v - m)) as f32));
+                Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+            });
+            let s = MatchSettings { max_iterations: 30, hue_layers: false, ..MatchSettings::default() };
+            match_opendrt(&lut, None, InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg), rec709(), &s).unwrap().config.look.to_array()
+        };
+        let (a, b) = (run(1.05), run(1.09));
+        let d: Vec<(f64, &str)> = LookParams::info()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == Kind::Float)
+            .map(|(i, p)| (((a[i] - b[i]).abs() / (p.max - p.min)) as f64, p.name))
+            .collect();
+        let mean = d.iter().map(|d| d.0).sum::<f64>() / d.len() as f64;
+        eprintln!("mean {mean:.3}, most {:?}", d.iter().max_by(|a, b| a.0.total_cmp(&b.0)));
+        assert!(mean < 0.08, "{mean} {d:?}");
     }
 
     /// Changing a later step's setting reuses the steps before it; asking again reuses all.
