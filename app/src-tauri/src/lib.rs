@@ -4,6 +4,7 @@
 //! Long jobs (analysis, OpenDRT fitting) run on a blocking thread so the window stays live.
 
 mod chart;
+mod refit;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use lutmatrix_core::film::{detect_feed, Feed, FeedKind, measure_stage, Stage, St
 use lutmatrix_core::lut::Lut;
 use lutmatrix_core::opendrt_match::{match_opendrt, MatchSettings, NoiseReport, OpenDrtMatch};
 use lutmatrix_core::preset_store::{data_dir, import_file, PresetStore, StoredPreset};
+use lutmatrix_core::refit::PresetSource;
 use lutmatrix_core::sample::Settings;
 use lutmatrix_core::spaces::camera::CAMERA_SPACES;
 use lutmatrix_core::spaces::curves::{LogCurve, ARRI_LOGC3_EIS};
@@ -35,7 +37,7 @@ struct AppState {
     /// The analysis on screen (what Export / Copy use) and the LUT file it came from.
     analysis: Mutex<Option<(String, Analysis)>>,
     /// The OpenDRT fit on screen (what Save as Preset uses).
-    odrt: Mutex<Option<OpenDrtMatch>>,
+    odrt: Mutex<Option<(PresetSource, OpenDrtMatch)>>,
     /// A LUT passed on the command line / via "Open With".
     initial_file: Mutex<Option<String>>,
     /// The batch (negatives × prints).
@@ -315,13 +317,14 @@ async fn opendrt_fit(req: OdrtRequest, state: State<'_, AppState>) -> CmdResult<
     let lut = load_cached(&state, &req.path)?;
     let file = file_name(&req.path);
     let name = Some(file.clone());
+    let source = PresetSource::full(&req.path, req.input, req.output);
     let mut m = tauri::async_runtime::spawn_blocking(move || match_opendrt(lut.as_ref(), name, req.input, req.output, &req.settings))
         .await
         .map_err(err)?
         .map_err(err)?;
     let words = stock_names().full_name(&file).unwrap_or(file);
     m.notes.extend(m.white.as_ref().and_then(|w| w.0.against_name(&words)));
-    *state.odrt.lock().unwrap() = Some(m.clone());
+    *state.odrt.lock().unwrap() = Some((source, m.clone()));
     Ok(m)
 }
 
@@ -333,6 +336,8 @@ fn store() -> CmdResult<PresetStore> {
 struct PresetRow {
     name: String,
     created: String,
+    /// It has a fit report, so its LUT can be fitted again.
+    refittable: bool,
     source_lut: String,
     grey_nits: f32,
     /// (metric label, fitted mean) when the preset has a fit report.
@@ -359,7 +364,8 @@ fn presets_list() -> CmdResult<PresetList> {
         presets: all
             .into_iter()
             .map(|p| PresetRow {
-                created: p.created_date(),
+                created: p.saved_date(),
+                refittable: p.report.is_some(),
                 error: p
                     .report
                     .as_ref()
@@ -397,8 +403,9 @@ fn preset_exists(name: String) -> CmdResult<bool> {
 #[tauri::command]
 fn preset_save(name: String, replace: bool, state: State<AppState>) -> CmdResult<String> {
     let guard = state.odrt.lock().unwrap();
-    let m = guard.as_ref().ok_or("no OpenDRT fit to save")?;
-    let p = StoredPreset::from_match(m, Some(&name)).map_err(err)?;
+    let (source, m) = guard.as_ref().ok_or("no OpenDRT fit to save")?;
+    let mut p = StoredPreset::from_match(m, Some(&name)).map_err(err)?;
+    p.luts = Some(source.clone());
     store()?.save(&p, replace).map_err(err)?;
     Ok(p.name)
 }
@@ -440,7 +447,7 @@ fn preset_import(paths: Vec<String>, replace: bool) -> CmdResult<Vec<String>> {
 #[tauri::command]
 fn preset_export(name: String, path: String) -> CmdResult<()> {
     let p = store()?.get(&name).map_err(err)?;
-    std::fs::write(&path, serde_json::to_string_pretty(&p).map_err(err)? + "\n").map_err(err)
+    std::fs::write(&path, p.export_json()).map_err(err)
 }
 
 /// Write OpenDRT with the named presets (menu order as given) to `path`. Off the main thread:
@@ -777,6 +784,9 @@ struct BatchProgress {
 /// results also go to a new folder under `batches/` in the data folder.
 #[tauri::command]
 async fn batch_run(req: BatchRunRequest, app: AppHandle, state: State<'_, AppState>) -> CmdResult<BatchView> {
+    if app.state::<refit::RefitState>().running.load(Ordering::SeqCst) {
+        return Err("presets are being refitted; run the batch when that is done".into());
+    }
     let (negatives, prints, fulls, folder) = {
         let mut b = state.batch.lock().unwrap();
         if b.running {
@@ -786,7 +796,7 @@ async fn batch_run(req: BatchRunRequest, app: AppHandle, state: State<'_, AppSta
             .items
             .iter()
             .filter(|i| i.include && i.stage == Stage::Negative)
-            .map(|i| Negative { name: i.name.clone(), file: i.file.clone(), lut: (*i.lut).clone(), input: i.input })
+            .map(|i| Negative { name: i.name.clone(), file: i.file.clone(), path: i.path.clone(), lut: (*i.lut).clone(), input: i.input })
             .collect();
         let prints: Vec<Print> = b
             .items
@@ -795,6 +805,7 @@ async fn batch_run(req: BatchRunRequest, app: AppHandle, state: State<'_, AppSta
             .map(|i| Print {
                 name: i.name.clone(),
                 file: i.file.clone(),
+                path: i.path.clone(),
                 lut: (*i.lut).clone(),
                 output: i.output,
                 feed: Feed { kind: req.print_feed.or(i.feed).unwrap_or_default(), cineon_gamut: req.cineon_gamut },
@@ -804,7 +815,7 @@ async fn batch_run(req: BatchRunRequest, app: AppHandle, state: State<'_, AppSta
             .items
             .iter()
             .filter(|i| i.include && i.stage == Stage::Full)
-            .map(|i| Full { name: i.name.clone(), file: i.file.clone(), lut: (*i.lut).clone(), input: i.input, output: i.output })
+            .map(|i| Full { name: i.name.clone(), file: i.file.clone(), path: i.path.clone(), lut: (*i.lut).clone(), input: i.input, output: i.output })
             .collect();
         // Negatives alone make nothing to match.
         if prints.is_empty() && fulls.is_empty() {
@@ -856,17 +867,6 @@ fn batch_cancel(state: State<AppState>) {
     state.batch_cancel.store(true, Ordering::Relaxed);
 }
 
-/// The full fit of one pair; it also becomes the on-screen fit (so OpenDRT Match can
-/// show and save it).
-#[tauri::command]
-fn batch_result(name: String, state: State<AppState>) -> CmdResult<OpenDrtMatch> {
-    let b = state.batch.lock().unwrap();
-    let r = b.results.iter().find(|r| r.name == name).ok_or("no such pair")?;
-    let m = r.result.clone().ok_or_else(|| r.error.clone().unwrap_or_else(|| "not fitted".into()))?;
-    *state.odrt.lock().unwrap() = Some(m.clone());
-    Ok(m)
-}
-
 /// Save fitted pairs to the preset library under their pair names.
 #[tauri::command]
 fn batch_save(names: Vec<String>, replace: bool, state: State<AppState>) -> CmdResult<Vec<String>> {
@@ -875,10 +875,11 @@ fn batch_save(names: Vec<String>, replace: bool, state: State<AppState>) -> CmdR
     let mut saved = Vec::new();
     let mut existing = Vec::new();
     for n in &names {
-        let Some(m) = b.results.iter().find(|r| &r.name == n).and_then(|r| r.result.as_ref()) else {
+        let Some((r, m)) = b.results.iter().find(|r| &r.name == n).and_then(|r| Some((r, r.result.as_ref()?))) else {
             continue;
         };
-        let p = StoredPreset::from_match(m, Some(n)).map_err(err)?;
+        let mut p = StoredPreset::from_match(m, Some(n)).map_err(err)?;
+        p.luts = r.luts.clone();
         if !replace && s.get(&p.name).is_ok() {
             existing.push(p.name);
             continue;
@@ -917,6 +918,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(state)
         .manage(chart::ChartState::default())
+        .manage(refit::RefitState::default())
         .invoke_handler(tauri::generate_handler![
             app_info,
             catalog,
@@ -947,10 +949,13 @@ pub fn run() {
             stock_names_import,
             batch_run,
             batch_cancel,
-            batch_result,
             batch_save,
             batch_existing,
             batch_export_csv,
+            refit::refit_find,
+            refit::refit_run,
+            refit::refit_cancel,
+            refit::refit_save,
             chart::chart_catalog,
             chart::chart_load,
             chart::chart_analyze,
