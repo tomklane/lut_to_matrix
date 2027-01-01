@@ -108,7 +108,8 @@ jobs:
       matrix:
         include:
           - name: macos
-            os: macos-latest
+            # Builds both halves of the universal app; GitHub's arm64 Macs can be unavailable for hours (D59).
+            os: macos-15-intel
             targets: aarch64-apple-darwin,x86_64-apple-darwin
           - name: windows
             os: windows-latest
