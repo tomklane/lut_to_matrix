@@ -6,6 +6,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-31
+
+### Changed
+- **The look now starts from one fixed place** too, the average of OpenDRT's nine looks, and is held
+  lightly to it (DECISIONS D71). Nearly identical LUTs get more similar look settings, and their
+  saturation stays more alike when you change the tonescale. How closely LUTs are matched is
+  the same on average, and matching is a little faster.
+- *Smoothing* in OpenDRT Match now makes a difference: it holds the look closer to that start, so
+  fewer sliders end at their limits, for a little less match.
+- Presets fitted before are unchanged; fit again for the new result.
+
 ## [0.25.0] - 2026-12-31
 
 ### Changed
