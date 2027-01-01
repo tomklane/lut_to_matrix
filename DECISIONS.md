@@ -1126,6 +1126,8 @@ Each entry: what, why, alternatives considered, and whether it is a user setting
 - So release only code that went through a pull request or a push to main with CI green.
 - Not chosen: skipping the repeat; paid larger runners (need an organization on a paid plan,
   and aren't faster for certain); a self-hosted runner (unsafe on a public repository).
+- Since 0.28.0 the macOS installer is built on the Intel runner too: it is a universal app either way,
+  and the release failed twice because GitHub had no arm64 Mac free.
 
 ## D60 — The fold guard tries three routes (2026-12-23)
 - Found by the first test run on an Intel Mac (D59): on the guard's test LUT the fold-free fit
