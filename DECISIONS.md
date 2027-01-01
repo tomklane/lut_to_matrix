@@ -1409,3 +1409,20 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
   without it and the report names the tonescales that fold.
 - The written DCTL is now compared with the port at 400 and 1000 nits as well; before, LUT Match
   presets were only compared at 100.
+
+## D74 — Refit: saved presets fitted again (0.28.0)
+Every version fits better, but a saved preset stayed as it was unless its LUTs were picked again.
+
+- **A preset remembers its LUTs** (`luts`: paths, stages, spaces, the film log a print was fed).
+  They are left out of exported files: a path says where on a computer, and often for which show.
+- **Older presets** are traced by name: the same path; the same file name in the user's folders;
+  the files named in the saved batch run; the report's LUT name; then the stock names a pair's name is made of.
+- **A name is not proof.** The report's gray axis is measured again on the LUT found; if any gray differs by more
+  than 0.2 in L\*, a\* or b\*, the row says it is a different LUT and it is only used if ticked.
+- **Old and new are measured alike**: the saved look is scored on the same samples, with the same metric and
+  the same safety checks as the new fit. The errors in an old report aren't used; versions measured differently.
+- **Nothing is replaced unasked.** New fits that are worse by more than 0.05 (the fit's own scatter) or fail a check
+  are not ticked. Replacing keeps the name and the place in the DCTL's menus, because a grade stores the
+  position, and copies the old file to `opendrt-presets-replaced` beside the library.
+- Presets of the same LUTs are fitted once; the panel says their new fits are the same.
+- Ten presets on hand (six LUT pairs): all traced and proven; mean ΔE2000 1.06–3.06 → 1.04–1.45, none worse.
