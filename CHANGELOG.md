@@ -21,6 +21,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Matching is faster and closer to the LUT: it no longer has to make the look hold under the 13
   stock tonescales as well.
 
+### Fixed
+- Some presets saved before 0.23.0 could not be built into a DCTL ("too close to folding to rule it
+  out") although they are fine: the no-fold proof had been given less time than when they were
+  fitted.
+
 ### Removed
 - *Hold with any tonescale*: every look does now. `--own-tonescale-only` does nothing and is kept
   for older scripts.

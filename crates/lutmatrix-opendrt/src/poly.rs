@@ -42,6 +42,9 @@ const Z_PER_STOP: f64 = 2.0 / 7.0;
 /// The proof gives up (and the polynomial is refused) past this many boxes.
 /// (Real fits take up to about 100,000, under half a second.)
 const MAX_BOXES: usize = 1_500_000;
+/// The same when a preset is written: it was proved when it was fitted, perhaps by a version
+/// that shared the work differently, so it gets all the time it may need (under a minute).
+const MAX_BOXES_WRITTEN: usize = 10_000_000;
 
 /// `c[level][term]` = (Δu, Δv, Δlog2 tsn).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -135,6 +138,16 @@ impl HuePoly {
 
     /// Proves that the map folds nowhere, at any amount from 0 to 1.
     pub fn prove(&self) -> Result<(), Unproven> {
+        self.prove_within(MAX_BOXES, MAX_BOXES / 8)
+    }
+
+    /// [`HuePoly::prove`] with more patience, for a saved preset.
+    pub fn prove_saved(&self) -> Result<(), Unproven> {
+        self.prove_within(MAX_BOXES_WRITTEN, MAX_BOXES_WRITTEN)
+    }
+
+    /// At most `most` boxes, and `each` of them in one tile.
+    fn prove_within(&self, most: usize, each: usize) -> Result<(), Unproven> {
         if !self.is_finite() {
             return Err(Unproven::Undecided);
         }
@@ -154,7 +167,7 @@ impl HuePoly {
                 if failed.load(Ordering::Relaxed) < i {
                     return (0, Ok(()));
                 }
-                let (n, r) = self.prove_box(x, y, k);
+                let (n, r) = self.prove_box(x, y, k, each);
                 if r.is_err() {
                     failed.fetch_min(i, Ordering::Relaxed);
                 }
@@ -163,12 +176,12 @@ impl HuePoly {
             .collect();
         let boxes: usize = parts.iter().map(|p| p.0).sum();
         parts.into_iter().find_map(|p| p.1.err()).map_or(Ok(()), Err)?;
-        if boxes > MAX_BOXES { Err(Unproven::Undecided) } else { Ok(()) }
+        if boxes > most { Err(Unproven::Undecided) } else { Ok(()) }
     }
 
     /// [`HuePoly::prove`] for one box over the level range from `k`: the boxes looked at,
     /// and the outcome.
-    fn prove_box(&self, x: I, y: I, k: usize) -> (usize, Result<(), Unproven>) {
+    fn prove_box(&self, x: I, y: I, k: usize, most: usize) -> (usize, Result<(), Unproven>) {
         let mut stack: Vec<(I, I, usize, I)> = vec![(x, y, k, I(0.0, 1.0))];
         let mut n = 0;
         while let Some((x, y, k, t)) = stack.pop() {
@@ -176,7 +189,7 @@ impl HuePoly {
                 continue;
             }
             n += 1;
-            if n > MAX_BOXES / 8 {
+            if n > most {
                 return (n, Err(Unproven::Undecided));
             }
             let (low, _) = self.bound(x, y, k, t);

@@ -343,7 +343,7 @@ fn prove_all(presets: &[LutMatchPreset], names: &[String]) -> Result<(), WriteEr
         let work = || {
             while let Some(i) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|i| *i < presets.len()) {
                 if let Some(l) = presets[i].hue_shape.and_then(|h| h.layers) {
-                    l.poly.prove().map_err(|e| WriteError::Folds(names[i].clone(), e))?;
+                    l.poly.prove_saved().map_err(|e| WriteError::Folds(names[i].clone(), e))?;
                 }
             }
             Ok(())
