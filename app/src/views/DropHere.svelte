@@ -1,13 +1,13 @@
 <script lang="ts">
   import Icon from "../lib/ui/Icon.svelte";
-  let { onopen, text = "Drop a LUT here" }: { onopen: () => void; text?: string } = $props();
+  let { onopen, text = "Drop a LUT here", compact = false }: { onopen: () => void; text?: string; compact?: boolean } = $props();
 </script>
 
-<div class="empty">
+<div class="empty" class:compact>
   <div class="well">
-    <Icon name="drop" size={40} />
+    <Icon name="drop" size={compact ? 26 : 40} />
     <h2>{text}</h2>
-    <p class="muted">A camera-log → display 3D LUT: .cube or .3dl</p>
+    <p class="muted">A camera-log → display 3D LUT: .cube, .3dl or .dat</p>
     <button class="btn primary large" onclick={onopen}>Open LUT…</button>
   </div>
 </div>
@@ -31,6 +31,19 @@
     gap: 10px;
     text-align: center;
     color: var(--label-3);
+  }
+  .compact {
+    min-height: 0;
+    height: auto;
+    padding: 0;
+  }
+  .compact .well {
+    width: 100%;
+    padding: 20px;
+    gap: 6px;
+  }
+  .compact h2 {
+    font-size: 15px;
   }
   h2 {
     color: var(--label);

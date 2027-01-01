@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api } from "./lib/api";
   import { app, cameraName, gamutLabel, transferLabel, type View } from "./lib/state.svelte";
-  import { listenForDrops, openFile, IMAGE_FILTER, IMAGE_RE, LUT_FILTER } from "./lib/platform";
+  import { baseName, listenForDrops, openFile, openFiles, IMAGE_FILTER, IMAGE_RE, LUT_FILTER, LUT_RE } from "./lib/platform";
   import Icon from "./lib/ui/Icon.svelte";
   import MatrixView from "./views/MatrixView.svelte";
   import OdrtView from "./views/OdrtView.svelte";
@@ -55,10 +55,16 @@
           return;
         }
         const still = paths.find((p) => IMAGE_RE.test(p));
-        const lut = paths.find((p) => /\.(cube|3dl|dat)$/i.test(p));
-        if (still && (app.view === "chart" || !lut)) app.openStill(still);
-        else if (lut) app.openLut(lut);
-        else app.notify("Drop a .cube, .3dl or .dat LUT, or a still with a chart", "error");
+        const luts = paths.filter((p) => LUT_RE.test(p));
+        const presets = paths.filter((p) => /\.json$/i.test(p));
+        if (app.view === "presets" && presets.length) app.importPresets(presets);
+        else if (still && (app.view === "chart" || !luts.length)) app.openStill(still);
+        else if (luts.length) {
+          // A LUT shows in Matrix and OpenDRT Match; from elsewhere, go to the latter.
+          if (app.view !== "matrix") app.view = "opendrt";
+          app.openLut(luts[0]);
+          if (luts.length > 1) app.notify(`Opened ${baseName(luts[0])}; drop several LUTs on the Batch tab to match them all`);
+        } else app.notify("Drop a .cube, .3dl or .dat LUT, or a still with a chart", "error");
       },
       (over) => (app.dragging = over),
     );
@@ -86,14 +92,22 @@
     if (p) app.openStill(p);
   }
 
+  async function addLuts() {
+    const p = await openFiles([LUT_FILTER]);
+    if (p.length) app.addToBatch(p);
+  }
+
   const chartView = $derived(app.view === "chart");
+  /** The views the open LUT belongs to. */
+  const lutView = $derived(app.view === "matrix" || app.view === "opendrt");
 
   function onKey(e: KeyboardEvent) {
     const mod = e.metaKey || e.ctrlKey;
     if (mod && e.key.toLowerCase() === "o") {
       e.preventDefault();
       if (chartView) chooseStill();
-      else chooseLut();
+      else if (app.view === "batch") addLuts();
+      else if (lutView) chooseLut();
     } else if (mod && ["1", "2", "3", "4", "5"].includes(e.key)) {
       e.preventDefault();
       app.view = views[Number(e.key) - 1].id;
@@ -112,10 +126,14 @@
         <button class="nav" class:on={app.view === v.id} onclick={() => (app.view = v.id)} title="{v.label} ({mac ? '⌘' : 'Ctrl+'}{i + 1})">
           <Icon name={v.icon} size={17} />
           <span>{v.label}</span>
-          {#if v.id === "presets" && app.presets?.presets.length}
+          {#if v.id === "presets" && app.refit.progress}
+            <span class="count">{app.refit.progress.done}/{app.refit.progress.total}</span>
+          {:else if v.id === "presets" && app.presets?.presets.length}
             <span class="count">{app.presets.presets.length}</span>
           {:else if v.id === "batch" && app.batchProgress}
             <span class="count">{app.batchProgress.done}/{app.batchProgress.total}</span>
+          {:else if (v.id === "opendrt" && app.odrtRunning) || (v.id === "chart" && app.odrtChartRunning)}
+            <span class="count"><span class="spinner" title="Matching…"></span></span>
           {/if}
         </button>
       {/each}
@@ -136,13 +154,15 @@
       <div class="titles" data-tauri-drag-region>
         <h1 data-tauri-drag-region>{titles[app.view]}</h1>
         {#if chartView && app.still}<div class="subtitle" data-tauri-drag-region title={app.still.file_name}>{app.still.file_name}</div>
-        {:else if !chartView && app.lut}<div class="subtitle" data-tauri-drag-region title={app.lut.file_name}>{app.lut.file_name}</div>{/if}
+        {:else if lutView && app.lut}<div class="subtitle" data-tauri-drag-region title={app.lut.file_name}>{app.lut.file_name}</div>{/if}
       </div>
       <div class="tools">
         {#if app.loadingLut || app.loadingStill || (chartView && app.chartAnalyzing)}<div class="spinner"></div>{/if}
         {#if chartView}
           <button class="btn" onclick={chooseStill} title="Open a still with a chart ({mac ? '⌘' : 'Ctrl+'}O)"><Icon name="open" size={15} /> Open Still…</button>
-        {:else}
+        {:else if app.view === "batch"}
+          <button class="btn" onclick={addLuts} title="Add LUTs; each is measured and sorted into its list ({mac ? '⌘' : 'Ctrl+'}O)"><Icon name="plus" size={15} /> Add LUTs…</button>
+        {:else if lutView}
           <button class="btn" onclick={chooseLut} title="Open a LUT ({mac ? '⌘' : 'Ctrl+'}O)"><Icon name="open" size={15} /> Open LUT…</button>
         {/if}
       </div>
@@ -167,12 +187,15 @@
 
   {#if app.dragging}
     <div class="dropveil fade-in">
-      <div class="dropbox"><Icon name="drop" size={34} /><div>{app.view === "batch" ? "Drop to add LUTs to the batch" : app.view === "chart" ? "Drop to open the still" : "Drop to open the LUT"}</div></div>
+      <div class="dropbox"><Icon name="drop" size={34} /><div>{app.view === "batch" ? "Drop to add LUTs to the batch" : app.view === "chart" ? "Drop to open the still" : app.view === "presets" ? "Drop presets to import them, or a LUT to match" : "Drop to open the LUT"}</div></div>
     </div>
   {/if}
 
   {#if app.toast}
-    <div class="toast fade-in" class:error={app.toast.kind === "error"} role="status">{app.toast.text}</div>
+    <div class="toast fade-in" class:error={app.toast.kind === "error"} role={app.toast.kind === "error" ? "alert" : "status"}>
+      <span>{app.toast.text}</span>
+      <button onclick={() => app.dismissToast()} aria-label="Dismiss"><Icon name="x" size={13} /></button>
+    </div>
   {/if}
 
   {#if app.showAbout}<About />{/if}
@@ -343,13 +366,46 @@
     color: var(--label);
     box-shadow: var(--shadow-pop);
     border-radius: 10px;
-    padding: 9px 16px;
+    padding: 9px 10px 9px 16px;
     max-width: min(640px, 80vw);
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
     z-index: 60;
     -webkit-user-select: text;
     user-select: text;
   }
   .toast.error {
     color: var(--red);
+  }
+  .toast button {
+    all: unset;
+    color: var(--label-3);
+    padding: 2px;
+    border-radius: 5px;
+    display: inline-flex;
+    flex: none;
+  }
+  .toast button:hover,
+  .toast button:focus-visible {
+    color: var(--label);
+    background: var(--surface-2);
+  }
+  .nav .count .spinner {
+    display: block;
+    width: 11px;
+    height: 11px;
+  }
+  .nav:not(.on):hover {
+    background: color-mix(in srgb, var(--label) 5%, transparent);
+  }
+  .nav:focus-visible,
+  .about:focus-visible {
+    outline: 3px solid var(--accent-soft);
+  }
+  .about:hover {
+    color: var(--label);
   }
 </style>

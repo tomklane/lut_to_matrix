@@ -2,8 +2,11 @@
   import { api, type BatchItem, type CineonGamut, type FeedKind, type PairSummary, type Stage, type StockNames } from "../lib/api";
   import { app, cameraName, fmt, gamutLabel, transferLabel } from "../lib/state.svelte";
   import { confirmAsk, LUT_FILTER, openFile, openFiles, saveFile } from "../lib/platform";
+  import { duration, matchSummary, secondsPerMatch } from "../lib/match";
   import Icon from "../lib/ui/Icon.svelte";
+  import SpacePicker from "../lib/ui/SpacePicker.svelte";
   import Toggle from "../lib/ui/Toggle.svelte";
+  import FitSettings from "./FitSettings.svelte";
 
   const b = $derived(app.batch);
   const negatives = $derived(b?.items.filter((i) => i.stage === "negative") ?? []);
@@ -50,8 +53,18 @@
     if (paths.length) await app.addToBatch(paths, stage);
   }
   async function remove(ids: number[]) {
-    app.batch = await api.batchRemove(ids);
+    try {
+      app.batch = await api.batchRemove(ids);
+    } catch (e) {
+      app.notify(String(e), "error");
+    }
   }
+  async function removeAll(list: BatchItem[], title: string) {
+    if (await confirmAsk(`Take all ${list.length} LUTs off the ${title} list? The files aren't touched.`, "Remove all", "Remove all")) await remove(list.map((i) => i.id));
+  }
+
+  /** The LUT whose spaces are being edited. */
+  let spacesOf = $state<number | null>(null);
 
   let editing = $state<number | null>(null);
   let editText = $state("");
@@ -72,8 +85,8 @@
   // Quick ticks for prints by variant ("Native", "D60" …) and the neutralized flag.
   const variantWords = $derived([...new Set(prints.map((p) => p.variant_word).filter((w): w is string => !!w))]);
   const hasFlags = $derived(prints.some((p) => p.flags.length > 0));
-  function tickPrints(test: (p: BatchItem) => boolean) {
-    update(prints.map((p) => ({ id: p.id, include: test(p) })));
+  function tick(list: BatchItem[], test: (p: BatchItem) => boolean) {
+    update(list.map((p) => ({ id: p.id, include: test(p) })));
   }
 
   function spaceLabel(i: BatchItem) {
@@ -135,19 +148,6 @@
 
   /* ---------- running ---------- */
 
-  const effort = $derived(app.match.max_iterations <= 60 ? "Quick" : app.match.max_iterations >= 250 ? "Thorough" : "Standard");
-  // Rough seconds a match on a fast computer; film layers and noise caps take several times
-  // longer. The estimate while running uses the real pace.
-  const perPair = $derived(
-    (effort === "Quick" ? 2.5 : effort === "Thorough" ? 12 : 6) +
-      (app.match.hue_shape && app.match.hue_layers ? 20 : 0) * (app.match.noise_cap !== null ? 3 : 1),
-  );
-  function duration(s: number) {
-    if (s < 90) return `${Math.max(1, Math.round(s))} s`;
-    if (s < 5400) return `${Math.round(s / 60)} min`;
-    return `${(s / 3600).toFixed(1)} h`;
-  }
-
   let now = $state(Date.now());
   $effect(() => {
     if (!running) return;
@@ -162,9 +162,22 @@
 
   async function run(checkOnly: boolean) {
     if (running) return;
+    const unsaved = (b?.results ?? []).filter((r) => r.fitted !== null && !app.batchSaved.has(r.name)).length;
+    if (
+      unsaved &&
+      !(await confirmAsk(
+        `${unsaved === 1 ? "1 fitted result isn't" : `${unsaved} fitted results aren't`} saved to your library. Starting again clears ${unsaved === 1 ? "it" : "them"} from the list.`,
+        "Clear the results?",
+        checkOnly ? "Check anyway" : "Match anyway",
+      ))
+    )
+      return;
+    app.batchStopping = false;
+    app.batchSaved = new Set();
     app.batchProgress = { done: 0, total: jobs, started: Date.now(), last: "" };
     if (app.batch) app.batch.results = [];
-    selected = new Set();
+    app.batchSelected = new Set();
+    const total = jobs;
     try {
       app.batch = await api.batchRun({
         settings: $state.snapshot(app.match),
@@ -173,13 +186,20 @@
         print_feed: app.batchPrintFeed,
         cineon_gamut: app.batchCineonGamut,
       });
-      if (!checkOnly) app.notify(`Batch finished: ${app.batch.results.filter((r) => r.fitted !== null).length} fitted`);
+      const done = app.batch.results;
+      const fitted = done.filter((r) => r.fitted !== null).length;
+      if (!checkOnly) app.notify(app.batchStopping && done.length < total ? `Batch stopped: ${fitted} fitted, ${total - done.length} not done` : `Batch finished: ${fitted} fitted`);
     } catch (e) {
       app.notify(String(e), "error");
       app.batch = await api.batchState();
     } finally {
       app.batchProgress = null;
+      app.batchStopping = false;
     }
+  }
+  async function stop() {
+    app.batchStopping = true;
+    await api.batchCancel();
   }
 
   /* ---------- results ---------- */
@@ -207,20 +227,19 @@
   const scale = $derived(Math.max(1, ...results.map((r) => r.stock ?? r.fitted ?? 0)));
   const checkOnlyResults = $derived(results.length > 0 && fittedCount === 0 && results.every((r) => !r.error));
 
-  let selected = $state(new Set<string>());
   let open = $state<string | null>(null);
   function toggle(name: string) {
-    const s = new Set(selected);
+    const s = new Set(app.batchSelected);
     if (s.has(name)) s.delete(name);
     else s.add(name);
-    selected = s;
+    app.batchSelected = s;
   }
   function selectAll(on: boolean) {
-    selected = on ? new Set(results.filter((r) => r.fitted !== null).map((r) => r.name)) : new Set();
+    app.batchSelected = on ? new Set(results.filter((r) => r.fitted !== null).map((r) => r.name)) : new Set();
   }
 
   async function saveSelected() {
-    const list = [...selected];
+    const list = [...app.batchSelected];
     if (!list.length) return;
     try {
       const existing = await api.batchExisting(list);
@@ -234,7 +253,9 @@
         if (!replace) return;
       }
       const saved = await api.batchSave(list, replace);
-      app.notify(`Saved ${saved.length} preset(s) to your library`);
+      app.batchSaved = new Set([...app.batchSaved, ...list]);
+      app.batchSelected = new Set();
+      app.notify(`Saved ${plural(saved.length, "preset")} to your library`);
       app.refreshPresets();
     } catch (e) {
       app.notify(String(e), "error");
@@ -258,7 +279,7 @@
     with every ticked print, as two LUT nodes in Resolve, and OpenDRT is matched to each pair. Pairs are named
     <span class="mono">negative_print</span> from their film stocks. With no negative ticked, each print
     is matched on its own. Full LUTs (camera log → display) are always matched on their own.
-    Each LUT is measured and sorted into its list; names that would repeat get a, b, c….
+    Each LUT is measured and sorted into its list; names that would repeat get a letter added.
   </p>
 
   <div class="cols">
@@ -266,19 +287,23 @@
       <div class="col">
         <div class="col-head">
           <div class="group-title">{col.title} <span class="faint">{col.n}/{col.list.length} ticked</span></div>
+          <span class="grow"></span>
+          {#if col.list.length > 1}<button class="btn plain" onclick={() => removeAll(col.list, col.title)} disabled={running}>Remove all…</button>{/if}
           <button class="btn" onclick={() => add(col.stage)} disabled={running}><Icon name="plus" size={13} /> Add…</button>
         </div>
-        {#if col.stage === "print" && prints.length > 1}
+        {#if col.list.length > 1}
           <div class="chips">
             <span class="faint">Tick:</span>
-            <button class="chip" onclick={() => tickPrints(() => true)}>All</button>
-            <button class="chip" onclick={() => tickPrints(() => false)}>None</button>
-            {#each variantWords as w (w)}
-              <button class="chip" onclick={() => tickPrints((p) => p.variant_word === w)}>{w}</button>
-            {/each}
-            {#if hasFlags}
-              <button class="chip" onclick={() => tickPrints((p) => p.flags.length > 0)}>Neutralized</button>
-              <button class="chip" onclick={() => tickPrints((p) => p.flags.length === 0)}>Not neutralized</button>
+            <button class="chip" onclick={() => tick(col.list, () => true)} disabled={running}>All</button>
+            <button class="chip" onclick={() => tick(col.list, () => false)} disabled={running}>None</button>
+            {#if col.stage === "print"}
+              {#each variantWords as w (w)}
+                <button class="chip" onclick={() => tick(prints, (p) => p.variant_word === w)} disabled={running}>{w}</button>
+              {/each}
+              {#if hasFlags}
+                <button class="chip" onclick={() => tick(prints, (p) => p.flags.length > 0)} disabled={running}>Neutralized</button>
+                <button class="chip" onclick={() => tick(prints, (p) => p.flags.length === 0)} disabled={running}>Not neutralized</button>
+              {/if}
             {/if}
           </div>
         {/if}
@@ -305,7 +330,21 @@
                     {i.name}{#if i.name_edited}<span class="faint"> ✎</span>{/if}
                   </button>
                 {/if}
-                <div class="sub" title={i.path}>{i.file} · {spaceLabel(i)}</div>
+                <div class="sub" title={i.path}>{i.file}</div>
+                {#if spacesOf === i.id}
+                  <div class="item-spaces">
+                    <SpacePicker
+                      input={i.input}
+                      output={i.output}
+                      show={i.stage === "negative" ? "input" : i.stage === "print" ? "output" : "both"}
+                      disabled={running}
+                      onchange={(c) => update([{ id: i.id, ...c }])}
+                    />
+                    <button class="btn plain" onclick={() => (spacesOf = null)}>Done</button>
+                  </div>
+                {:else}
+                  <button class="sub spaces-btn" onclick={() => (spacesOf = i.id)} title="Change the spaces this LUT is read with" disabled={running}>{spaceLabel(i)}</button>
+                {/if}
                 <div class="sub measured" class:bad={i.measured.stage !== i.stage} title={i.measured.reason}>
                   {#if i.measured.stage !== i.stage}<Icon name="warn" size={11} />{/if}
                   <span class="ell"
@@ -379,12 +418,17 @@
   <div class="group-title">Run</div>
   <div class="group">
     <div class="row">
-      <div class="label">
-        Matching settings
-        <div class="sub">From OpenDRT Match: tone tint {app.match.tone_tint ? "on" : "off"} · hue shaping {app.match.hue_shape ? `on${app.match.hue_layers ? ", film layers" : ""}${app.match.tps3d ? ", TPS3D" : ""}` : "off"} · effort {effort.toLowerCase()} · smoothing {app.match.regularization === 0 ? "off" : app.match.regularization}</div>
+      <div class="label">Fit settings<div class="sub">{matchSummary(app.match)}</div></div>
+      <div class="value">
+        <button class="btn" onclick={() => (app.batchShowSettings = !app.batchShowSettings)} aria-expanded={app.batchShowSettings}>{app.batchShowSettings ? "Hide" : "Change…"}</button>
       </div>
-      <div class="value"><button class="btn plain" onclick={() => (app.view = "opendrt")}>Change…</button></div>
     </div>
+    {#if app.batchShowSettings}
+      <div class="settings fade-in">
+        <FitSettings disabled={running} />
+        <p class="faint small">The same settings as on the OpenDRT Match tab and in Refit.</p>
+      </div>
+    {/if}
     {#if alone}
       <div class="row">
         <div class="label">
@@ -426,7 +470,7 @@
     {/if}
     <div class="row">
       <div class="label">Fit mismatched LUTs<div class="sub">Pairs or LUTs whose 18% gray lands far off, or that clip between the stages, are skipped unless this is on</div></div>
-      <div class="value"><Toggle bind:checked={app.batchFitMismatched} label="Fit mismatched LUTs" /></div>
+      <div class="value"><Toggle bind:checked={app.batchFitMismatched} label="Fit mismatched LUTs" disabled={running} /></div>
     </div>
     <div class="row go">
       {#if app.batchProgress}
@@ -434,17 +478,18 @@
         <div class="progress">
           <div class="track"><div class="fill" style="width:{p.total ? (100 * p.done) / p.total : 0}%"></div></div>
           <div class="sub num">
-            {`${p.done} of ${p.total}`}{p.last ? ` · last: ${p.last}` : ""}{remaining !== null ? ` · about ${duration(remaining)} left` : ""}
+            {app.batchStopping ? "Stopping after the LUT being matched… " : ""}{`${p.done} of ${p.total}`}{p.last ? ` · last: ${p.last}` : ""}{remaining !== null && !app.batchStopping ? ` · about ${duration(remaining)} left` : ""}
           </div>
         </div>
-        <button class="btn" onclick={() => api.batchCancel()}><Icon name="stop" size={13} /> Stop</button>
+        <button class="btn" onclick={stop} disabled={app.batchStopping}><Icon name="stop" size={13} /> {app.batchStopping ? "Stopping…" : "Stop"}</button>
       {:else}
         <span class="muted"
-          >{jobs ? `${kinds.join(" + ")} · about ${duration(jobs * perPair)}` : nNeg ? "Tick at least one print or full LUT" : "Nothing ticked"}</span
+          >{jobs ? `${kinds.join(" + ")} · about ${duration(jobs * secondsPerMatch(app.match))}` : nNeg ? "Tick at least one print or full LUT" : "Nothing ticked"}</span
         >
         <span class="grow"></span>
-        <button class="btn" onclick={() => run(true)} disabled={!jobs}>Check</button>
-        <button class="btn primary large" onclick={() => run(false)} disabled={!jobs}
+        {#if app.refit.progress}<span class="muted">Presets are being refitted</span>{/if}
+        <button class="btn" onclick={() => run(true)} disabled={!jobs || !!app.refit.progress} title="Check the pairs fit together, without matching">Check</button>
+        <button class="btn primary large" onclick={() => run(false)} disabled={!jobs || !!app.refit.progress}
           ><Icon name="play" size={14} /> {goLabel}</button
         >
       {/if}
@@ -459,9 +504,9 @@
       </div>
       {#if fittedCount}
         <div class="res-tools">
-          <button class="btn plain" onclick={() => selectAll(selected.size === 0)}>{selected.size ? "Select none" : "Select all fitted"}</button>
+          <button class="btn plain" onclick={() => selectAll(app.batchSelected.size === 0)}>{app.batchSelected.size ? "Select none" : "Select all fitted"}</button>
           <button class="btn" onclick={exportCsv}>Export CSV…</button>
-          <button class="btn primary" onclick={saveSelected} disabled={!selected.size}>Save {selected.size || ""} to Library</button>
+          <button class="btn primary" onclick={saveSelected} disabled={!app.batchSelected.size}>Save {app.batchSelected.size || ""} to Library</button>
         </div>
       {/if}
     </div>
@@ -480,12 +525,12 @@
         <div class="tr" class:open={open === r.name}>
           <span>
             {#if r.fitted !== null}
-              <input type="checkbox" checked={selected.has(r.name)} onchange={() => toggle(r.name)} aria-label="Select {r.name}" />
+              <input type="checkbox" checked={app.batchSelected.has(r.name)} onchange={() => toggle(r.name)} aria-label="Select {r.name}" />
             {/if}
           </span>
           <button class="pair" onclick={() => (open = open === r.name ? null : r.name)}>
             <Icon name="chevron" size={11} />
-            <span class="mono">{r.name}</span>{#if r.full}<span class="tag">full</span>{:else if r.print_input}<span class="tag">print</span>{/if}
+            <span class="mono">{r.name}</span>{#if r.full}<span class="tag">full</span>{:else if r.print_input}<span class="tag">print</span>{/if}{#if app.batchSaved.has(r.name)}<span class="tag saved">saved</span>{/if}
           </button>
           <span class="num">
             {#if r.fitted !== null}
@@ -613,7 +658,46 @@
     border: 1px solid var(--border, currentColor);
     opacity: 0.75;
   }
+  .spaces-btn {
+    all: unset;
+    display: block;
+    cursor: pointer;
+    font-size: 11.5px;
+    color: var(--label-2);
+    border-bottom: 1px dotted var(--label-3);
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    width: fit-content;
+  }
+  .spaces-btn:hover:not(:disabled),
+  .spaces-btn:focus-visible {
+    color: var(--accent);
+  }
+  .spaces-btn:disabled {
+    cursor: default;
+    border-bottom-color: transparent;
+  }
+  .item-spaces {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0;
+  }
+  .settings {
+    background: color-mix(in srgb, var(--label) 3%, transparent);
+    border-top: 1px solid var(--separator);
+    border-bottom: 1px solid var(--separator);
+  }
+  .settings .small {
+    margin: 4px 14px 10px;
+  }
+  .tag.saved {
+    color: var(--green);
+    opacity: 1;
+  }
   .col-head {
+    gap: 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;

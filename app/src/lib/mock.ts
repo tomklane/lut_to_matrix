@@ -3,7 +3,7 @@
 // produce them with `lutmatrix inspect --json`, `fit --json` and `opendrt fit --json`).
 // Never bundled in production builds.
 
-import type { PresetRow } from "./api";
+import type { PresetRow, RefitResult, RefitRow } from "./api";
 
 const fixtures = new Map<string, unknown>();
 async function fx(name: string): Promise<any> {
@@ -40,9 +40,9 @@ const cameras: [string, string, string, boolean][] = [
 let presets: PresetRow[] = params.has("empty")
   ? []
   : [
-      { name: "LUT Match Look A", created: "2026-10-17", source_lut: "LookA_LogC3_Rec709.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, noise: [1.09, 1.24], notes: [] },
-      { name: "LUT Match Look B", created: "2026-10-17", source_lut: "LookB_LogC3_Rec709.cube", grey_nits: 4.45, error: ["ΔE2000", 2.3], stock_error: 10.47, noise: [1.34, 1.61], notes: [] },
-      { name: "LUT Match Print C", created: "2026-10-17", source_lut: "ACES2065_to_PrintC_709G24.cube", grey_nits: 9.49, error: ["ΔE2000", 2.37], stock_error: 4.9, noise: null, notes: ["luminance fell with rising exposure for 7 colour(s); refitted with brilliance frozen"] },
+      { name: "LUT Match Look A", created: "2026-10-17", refittable: true, source_lut: "LookA_LogC3_Rec709.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, noise: [1.09, 1.24], notes: [] },
+      { name: "LUT Match Look B", created: "2026-10-17", refittable: true, source_lut: "LookB_LogC3_Rec709.cube", grey_nits: 4.45, error: ["ΔE2000", 2.3], stock_error: 10.47, noise: [1.34, 1.61], notes: [] },
+      { name: "LUT Match Print C", created: "2026-10-17", refittable: true, source_lut: "ACES2065_to_PrintC_709G24.cube", grey_nits: 9.49, error: ["ΔE2000", 2.37], stock_error: 4.9, noise: null, notes: ["luminance fell with rising exposure for 7 colour(s); refitted with brilliance frozen"] },
     ];
 
 export async function mockInvoke(cmd: string, args: Record<string, any> = {}): Promise<unknown> {
@@ -101,7 +101,7 @@ export async function mockInvoke(cmd: string, args: Record<string, any> = {}): P
     case "preset_exists":
       return presets.some((p) => p.name.toLowerCase() === String(args.name).toLowerCase());
     case "preset_save":
-      presets = [...presets.filter((p) => p.name !== args.name), { name: args.name, created: "2026-10-17", source_lut: "LookA.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, noise: [1.09, 1.24], notes: [] }];
+      presets = [...presets.filter((p) => p.name !== args.name), { name: args.name, created: "2026-10-17", refittable: true, source_lut: "LookA.cube", grey_nits: 10.84, error: ["ΔE2000", 0.86], stock_error: 2.8, noise: [1.09, 1.24], notes: [] }];
       return args.name;
     case "preset_remove":
       presets = presets.filter((p) => p.name !== args.name);
@@ -180,6 +180,27 @@ export async function mockInvoke(cmd: string, args: Record<string, any> = {}): P
       return "1 0 0\n0 1 0\n0 0 1";
     case "chart_preset_save":
       return args.name;
+    case "refit_find":
+      await sleep(400);
+      return presets
+        .filter((p) => !args.names.length || args.names.includes(p.name))
+        .map((p, i): RefitRow => {
+          const ok = args.files.length || args.folders.length || i === 0;
+          return { name: p.name, status: ok ? "ready" : "missing", why: null, paths: ok ? [`/Users/you/LUTs/${p.source_lut}`] : [], files: ok ? [p.source_lut] : [], proved: !!ok, key: p.source_lut };
+        });
+    case "refit_run": {
+      const out: RefitResult[] = [];
+      for (const [i, name] of (args.names as string[]).entries()) {
+        await sleep(800);
+        const b = presets.find((p) => p.name === name)?.error?.[1] ?? 1;
+        const side = (mean: number, folds: number) => ({ mean, p95: mean * 2.4, gray: mean / 2, folds, safe: folds === 0 });
+        out.push({ name, metric: "ΔE2000", before: side(b, i), after: side(b * 0.8, 0), noise: 1.05, seconds: 40, notes: [], error: null });
+        window.dispatchEvent(new CustomEvent("refit-one", { detail: { done: i + 1, total: args.names.length, result: out[i] } }));
+      }
+      return out;
+    }
+    case "refit_save":
+      return { saved: args.names.map((n: string) => [n, args.how === "replace" ? n : `${n} 2`]), problems: [] };
     case "batch_existing":
       return [];
     case "batch_save":

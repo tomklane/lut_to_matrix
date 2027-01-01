@@ -14,6 +14,7 @@ export const IMAGE_FILTER: FileFilter = {
 export const IMAGE_RE = /\.(tiff?|exr|png|jpe?g|dpx)$/i;
 export const DCTL_FILTER: FileFilter = { name: "DCTL", extensions: ["dctl"] };
 
+export const LUT_RE = /\.(cube|3dl|dat)$/i;
 export const LUT_FILTER: FileFilter = { name: "LUT", extensions: ["cube", "3dl", "dat", "CUBE", "3DL", "DAT"] };
 
 export async function openFile(filters: FileFilter[], defaultPath?: string): Promise<string | null> {
@@ -30,6 +31,16 @@ export async function openFiles(filters: FileFilter[]): Promise<string[]> {
   }
   const { open } = await import("@tauri-apps/plugin-dialog");
   const r = await open({ multiple: true, directory: false, filters });
+  return Array.isArray(r) ? r : r ? [r] : [];
+}
+
+export async function openFolders(defaultPath?: string): Promise<string[]> {
+  if (!inTauri) {
+    const p = devPrompt("Folders to open");
+    return p ? [p] : [];
+  }
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const r = await open({ multiple: true, directory: true, defaultPath });
   return Array.isArray(r) ? r : r ? [r] : [];
 }
 
@@ -64,8 +75,8 @@ export async function listenForDrops(onDrop: (paths: string[]) => void, onHover:
     window.addEventListener("drop", (e) => {
       e.preventDefault();
       onHover(false);
-      const f = e.dataTransfer?.files?.[0];
-      if (f) onDrop([f.name]);
+      const f = [...(e.dataTransfer?.files ?? [])].map((f) => f.name);
+      if (f.length) onDrop(f);
     });
     return;
   }
