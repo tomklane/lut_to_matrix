@@ -1359,10 +1359,9 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
 - **No artifacts:** both the coloured and the neutral part of q rise with n (the latter may fall by a tenth),
   so no two colours meet and every channel of a colour in P3 rises with exposure; tested for pairs of
   61 tonescales, corners of the fitted range included. Scanned: 14 fitted
-  presets of display looks with the 13 stock tonescales and each other's: no folds and no falling
-  brightness in SDR, and no sharper than with their own beyond a few per cent. At 1000 nits presets
-  fitted for SDR fold some colours with their own tonescale already; swapped, between 0.6 and 2.5 times as
-  many, against 1.1 to 70 times as many before. For HDR, fit to an HDR LUT.
+  presets of display looks, over ARRI LogC3's gamut, with the 13 stock tonescales and each other's: no folds and no falling
+  brightness in SDR, and no sharper than with their own beyond a few per cent. The folds first reported
+  here at 1000 nits were the scan's mistake (D73); there are none in HDR either.
 - **Tone Tint** works on OpenDRT's tonescale level, so on another look a tint slid to another
   brightness. A tint from another preset now takes the level at which its own tonescale shows
   the brightness shown here.
@@ -1377,3 +1376,36 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
   with their own tonescales, so that much is the fits themselves. Without refitting, a pair
   saved before D69: 29 → 17 %, 2.31 → 2.04 ΔE under Umbra. With their own tonescale, nine LUTs not used for
   tuning: 1.30 → 1.12 on average.
+
+## D73 — Presets work in HDR (user request 2027-01-01)
+- "All presets must work in HDR." D72's scan had reported folds in HDR, for stock looks as well.
+- **They weren't folds**, but three faults in the scan, all of which SDR hides:
+  1. "Rec.2020 (P3 Limited)" clips to P3 before it converts to Rec.2020, so a clipped channel doesn't
+     show as 0 in the codes, and its flat determinant was taken for a fold (up to 1,985 points, at
+     100 nits just as at 1000). The scan now looks at the same colours as P3.
+  2. Codes within 0.2 % of peak white are skipped; for PQ that was code 1 (10,000 nits), not the display's peak.
+  3. A channel at 0 in a colour 5–8 stops over moves the codes by less than f32 resolves, and rounding
+     decided the sign. Such a channel is now measured again with a step 7.5 times as long (at 10 and 30
+     times 1e-3 the results agree, and are positive).
+- **Result:** colours in the gamut of ARRI's LogC3 (AWG3): no folds for eight saved and six new presets and
+  the stock looks at 203, 600 and 1000 nits, with each preset under all 13 stock tonescales, and no falling
+  brightness. (One stock look, Base, folds four points on Rec.709.) Over all of DaVinci Wide Gamut, at its very edge and 6 stops or
+  more over, two of the nine stock looks have 4–6 points at 1000 nits; the new presets none with their own
+  tonescale, and at most one of 117,000 with another.
+- The faults did harm: fits to Rec.2020 HDR LUTs bent colours away from the phantom folds. Two such LUTs:
+  mean ΔE ITP 4.45 → 3.69 and 6.11 → 5.19, in 46 and 58 s instead of 165 and 90.
+- **SDR presets in HDR** change as OpenDRT's own looks do: at the same exposure, median hue shift at middle
+  gray 0.7–2.2° (stock looks 0–4.4°), one stop up 2.9–6.4° (0–7.9°), two stops up 4.6–10.4° (0–10.7°);
+  median chroma 1.06–1.14 times SDR's at middle gray (1.00–1.18).
+- **Checked from now on, not assumed.** A preset is fitted for its LUT's display only. The fold guard and
+  Film Layers now also scan HDR (1000 nits, the most the DCTL's slider gives; P3, whose colours
+  Rec.2020 shares), with the same force as the LUT's own display. TPS3D may not add any.
+- **Rec.709 is best effort:** Film Layers work against folds there as well, and the report counts them,
+  but Hue Shaping isn't given up for it. Requiring it cost one LUT its Hue Shaping (1.00 → 2.55 ΔE).
+- Cost in match: nine LUTs not used for tuning 1.12 → 1.16 on average; six Cinema presets 1.22 → 1.24.
+- **Tonescales in Film Layers' last check.** LUTs with a log output stay dark, so a brighter
+  tonescale asks such a look for its colour at exposures it was never fitted at, where it can fold.
+  If a fit fails for that, it is run again working against it; if that fails too, the match is kept
+  without it and the report names the tonescales that fold.
+- The written DCTL is now compared with the port at 400 and 1000 nits as well; before, LUT Match
+  presets were only compared at 100.

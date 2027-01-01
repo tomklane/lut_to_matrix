@@ -291,7 +291,8 @@ Presets are named as the batch names a full LUT (your stock names, e.g.
 `FilmLog_2393v2`), else after the LUT file; the name can be changed before saving.
 The report compares the stock Standard look, the best unmodified preset and the fit, and
 runs safety checks (output range, luminance never falling as exposure rises, smoothness,
-no folds). A **fold** is a place where neighbouring colours swap order, which shows as an
+no folds, on the LUT's own display and in HDR at 1000 nits; Rec.709 is checked too). Presets
+fitted to SDR LUTs can be used in HDR and the other way round. A **fold** is a place where neighbouring colours swap order, which shows as an
 edge in a smooth gradient; any the fit leaves are refitted away (`--no-fold-guard` to skip).
 
 **The LUT's white is kept.** A LUT whose white is D60 (or D55, or anything else) gives a preset

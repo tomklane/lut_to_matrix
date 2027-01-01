@@ -23,7 +23,7 @@ use nalgebra::{DMatrix, DVector};
 
 use crate::difference::{xyz_nits_to_ictcp, Metric, Scorer};
 use crate::math::Vec3;
-use crate::opendrt_match::{code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, open_ended, roughness, roughness_lines, to_di, FOLD_MARGIN};
+use crate::opendrt_match::{code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, open_ended, other_displays, roughness, roughness_lines, to_di, FOLD_MARGIN};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::{InputSpace, OutputSpace};
 use crate::work::{parallel_map, render};
@@ -667,6 +667,8 @@ impl SplineFit<'_> {
     fn accept(&self, s: &HueSpline, own_states: &[([f32; 3], f32)]) -> Result<HueSpline, String> {
         let folds = |c: &Config| fold_scan(c, self.fold_grid, 0.0).len();
         let (f1, f5) = (folds(&self.cfg), folds(&half(&self.cfg)));
+        let elsewhere = |c: &Config| other_displays(c).iter().map(|d| folds(&d.1)).sum::<usize>();
+        let f9 = elsewhere(&self.cfg);
         let rev = exposure_reversals(&self.cfg, &self.ring_space, &self.output).len();
         let sharp = roughness(&self.cfg, &self.ring_space, 33).max(1.1 * self.stock_roughness);
         let cap = self.noise_cap.map(|c| (1.01 * c).max(self.worst_noise(&self.cfg)));
@@ -679,6 +681,8 @@ impl SplineFit<'_> {
                 format!("{own} fold(s) in the spline")
             } else if folds(&c) > f1 || folds(&half(&c)) > f5 {
                 "folds".into()
+            } else if elsewhere(&c) > f9 {
+                "folds in HDR or on Rec.709".into()
             } else if roughness(&c, &self.ring_space, 33) > sharp {
                 "sharper transitions than the stock looks".into()
             } else if cap.is_some_and(|m| self.worst_noise(&c) > m) {

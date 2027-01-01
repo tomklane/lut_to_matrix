@@ -581,6 +581,10 @@ fn print_match(m: &OpenDrtMatch) {
         s.folds,
         s.stock_folds
     );
+    if !s.other_displays.is_empty() {
+        let d: Vec<String> = s.other_displays.iter().map(|(n, f)| format!("{n}: {f}")).collect();
+        println!("  {:<15} folds elsewhere: {}", "", d.join(", "));
+    }
     if let Some(n) = &m.noise {
         println!(
             "  {:<15} vs the LUT on low-chroma colours: brightness ×{:.2} (95th percentile, worst ×{:.2}), colour ×{:.2} (worst ×{:.2})",

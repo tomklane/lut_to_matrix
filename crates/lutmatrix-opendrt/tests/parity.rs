@@ -386,7 +386,8 @@ fn lut_match_dctl_matches_port() {
         // Stock tonescales, then two of the presets' own (14 = the first preset's).
         for tonescale in [0, 4, 11, 14, 16] {
             for display_encoding in [0, 4, 5, 6, 9] {
-                for slider in [10.0f32, 7.0] {
+                // SDR, and HDR up to the slider's 1000 nits.
+                for (slider, peak) in [(10.0f32, 100.0f32), (7.0, 100.0), (10.0, 1000.0), (7.0, 400.0)] {
                     // Tone Tint menu: USE LOOK PRESET, Off, each tint; amount 1 or 0.4.
                     // Hue Shaping menu: USE LOOK PRESET, Off; amount 1 or less.
                     for (tt, amt, hs, hs_amt) in
@@ -395,17 +396,20 @@ fn lut_match_dctl_matches_port() {
                         let p = Presets { look, tonescale, display_encoding, ..Presets::default() };
                         let mut case = preset_case(String::new(), Presets { look: 0, tonescale: 0, ..p }, |_| {});
                         case.cfg = lut_match_config(&presets, &p, slider).unwrap();
+                        case.cfg.peak_nits = peak;
                         if look >= 9 && tonescale < 14 {
-                            assert_eq!(Some(case.cfg), presets[look - 9].config(&p, slider));
+                            assert_eq!(Some(case.cfg), presets[look - 9].config(&p, slider).map(|c| Config { peak_nits: peak, ..c }));
                         }
                         if look < 9 && tonescale < 14 {
                             let mut stock = Config::from_presets(&p).unwrap();
                             stock.grey_nits = slider;
+                            stock.peak_nits = peak;
                             assert_eq!(case.cfg, stock);
                         }
                         case.cpp[0].1 = look as f64;
                         case.cpp[1].1 = tonescale as f64;
-                        case.cpp.retain(|(k, _)| k != "tn_Lg");
+                        case.cpp.retain(|(k, _)| k != "tn_Lg" && k != "tn_Lp");
+                        case.cpp.push(("tn_Lp".into(), peak as f64));
                         case.cpp.push(("tn_Lg".into(), slider as f64));
                         match tt {
                             0 => {}
@@ -429,7 +433,7 @@ fn lut_match_dctl_matches_port() {
                         case.cpp.push(("_hs".into(), hs as f64));
                         case.cpp.push(("_hs_amt".into(), hs_amt as f64));
                         case.name = format!(
-                            "look {look} tonescale {tonescale} encoding {display_encoding} slider {slider} tint {tt} amount {amt} shaping {hs} amount {hs_amt}"
+                            "look {look} tonescale {tonescale} encoding {display_encoding} slider {slider} peak {peak} tint {tt} amount {amt} shaping {hs} amount {hs_amt}"
                         );
                         cases.push(case);
                     }

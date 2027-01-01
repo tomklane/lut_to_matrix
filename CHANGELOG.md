@@ -6,6 +6,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.27.1] - 2027-01-01
+
+### Changed
+- **Every fit is now checked in HDR** (DECISIONS D73): folds (neighbouring colours swapping order)
+  are looked for, and fitted away, at 1000 nits as well as on the LUT's own display, and as far as
+  possible on Rec.709. The report shows each.
+
+### Fixed
+- Matches to Rec.2020 HDR LUTs are closer and faster. The fold check took colours that are simply
+  clipped to P3, and rounding near peak white, for folds, and the fit bent other colours to get rid of them. Presets fitted to
+  such LUTs before should be fitted again; presets from SDR LUTs are fine as they are, in HDR too.
+- LUTs with a log output get Film Layers again. 0.27.0 rejected them for folds under brighter
+  tonescales; now the match is kept and the report names the tonescales to avoid.
+
 ## [0.27.0] - 2027-01-01
 
 ### Changed

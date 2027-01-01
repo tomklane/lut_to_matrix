@@ -242,22 +242,25 @@ mod tests {
         }
     }
 
-    /// Grays are exactly the new tonescale's, from black to white, whatever the look's own.
+    /// Grays are exactly the new tonescale's, from black to white, whatever the look's own, in
+    /// SDR and HDR (as PQ codes there).
     #[test]
     fn grays_are_the_new_tonescale() {
         let all = tonescales();
-        for (k, own) in all.iter().enumerate().step_by(5) {
-            for (j, new) in all.iter().enumerate().step_by(3) {
-                let mut c = Config { eotf: Eotf::Linear, grey_nits: own.grey_nits, ..Config::default() };
-                own.tone.apply_to(&mut c.look);
-                let mut n = Config { grey_nits: new.grey_nits, ..c };
-                new.tone.apply_to(&mut n.look);
-                c.tonescale = Some(*new);
-                let (a, b) = (OpenDrt::new(&c), OpenDrt::new(&n));
-                for i in 0..=140 {
-                    let x = di(0.18 * 2.0f32.powf(-7.0 + i as f32 / 10.0));
-                    let (p, q) = (a.apply([x; 3])[1].powf(1.0 / 2.4), b.apply([x; 3])[1].powf(1.0 / 2.4));
-                    assert!((p - q).abs() < 1.5e-3, "{k} shown with {j} at {i}: {p} vs {q}");
+        for (peak, eotf) in [(100.0, Eotf::Power24), (400.0, Eotf::Pq), (1000.0, Eotf::Pq)] {
+            for (k, own) in all.iter().enumerate().step_by(5) {
+                for (j, new) in all.iter().enumerate().step_by(3) {
+                    let mut c = Config { eotf, peak_nits: peak, grey_nits: own.grey_nits, ..Config::default() };
+                    own.tone.apply_to(&mut c.look);
+                    let mut n = Config { grey_nits: new.grey_nits, ..c };
+                    new.tone.apply_to(&mut n.look);
+                    c.tonescale = Some(*new);
+                    let (a, b) = (OpenDrt::new(&c), OpenDrt::new(&n));
+                    for i in 0..=140 {
+                        let x = di(0.18 * 2.0f32.powf(-7.0 + i as f32 / 10.0));
+                        let (p, q) = (a.apply([x; 3])[1], b.apply([x; 3])[1]);
+                        assert!((p - q).abs() < 1.5e-3, "{k} shown with {j} at {i}, {peak} nits: {p} vs {q}");
+                    }
                 }
             }
         }
@@ -286,8 +289,8 @@ mod tests {
     #[test]
     fn channels_rise_with_exposure() {
         let all = tonescales();
-        for own in all.iter().step_by(4) {
-            let mut cfg = Config { grey_nits: own.grey_nits, ..Config::default() };
+        for (k, own) in all.iter().enumerate().step_by(4) {
+            let mut cfg = Config { grey_nits: own.grey_nits, peak_nits: [100.0, 1000.0][k / 4 % 2], ..Config::default() };
             own.tone.apply_to(&mut cfg.look);
             for new in all.iter().step_by(3) {
                 let s = Swap::new(new, &cfg);

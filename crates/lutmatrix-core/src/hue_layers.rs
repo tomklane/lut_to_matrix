@@ -32,7 +32,7 @@ use nalgebra::{DMatrix, DVector};
 use crate::difference::Scorer;
 use crate::hue_spline::{second_difference, sharpness, six_det, uniform, weights, V3};
 use crate::math::{whites, Vec3};
-use crate::opendrt_match::{boxed_step, open_ended, code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, roughness, roughness_lines, to_di, Vars, FOLD_MARGIN};
+use crate::opendrt_match::{boxed_step, open_ended, other_displays, code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, roughness, roughness_lines, to_di, Vars, FOLD_MARGIN};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::{InputSpace, OutputSpace};
 use crate::work::{parallel_map, render};
@@ -80,7 +80,19 @@ const H: f64 = 4e-3;
 /// Terms per job.
 const BLOCK: usize = 128;
 
+/// What the fit does about the stock tonescales, under which it may not fold either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tones {
+    /// Looked at in the end: a look seldom folds there when it doesn't with its own (D72).
+    Checked,
+    /// Worked against in the fit, too.
+    Steered,
+    /// Not looked at, for a LUT that no such fit follows, as one with a log output.
+    Ignored,
+}
+
 pub(crate) struct LayerFit<'a> {
+    pub tones: Tones,
     /// The finished ordinary fit, with Fourier curves.
     pub cfg: Config,
     /// Look parameters kept (as in `MatchSettings::freeze`).
@@ -140,7 +152,13 @@ const HALF: At = 1;
 const OFF: At = 2;
 const QUARTER: At = 3;
 const MOST: At = 4;
-const LOOKS: usize = 5;
+/// On other displays (HDR, Rec.709), only looked at for folds (D73).
+const ELSEWHERE: At = 5;
+/// With the stock tonescale that takes bright colours furthest up the look's own (Dystopic):
+/// a look whose own stays dark is asked for its colour at exposures it never sees itself.
+const BRIGHT: At = 7;
+const BRIGHTEST: usize = 8;
+const LOOKS: usize = 8;
 /// Each of those again without the final clamp, for folds ([`crate::opendrt_match::fold_measure`]).
 const VARIANTS: usize = 2 * LOOKS;
 
@@ -159,6 +177,8 @@ fn variant(c: &Config, at: At) -> Config {
         FULL => *c,
         QUARTER | HALF | MOST => at_amount(c, amount(at) as f32),
         OFF => off(c),
+        BRIGHT => with_tone(c, BRIGHTEST),
+        t if t < BRIGHT => other_displays(c).get(t - ELSEWHERE).map_or(*c, |d| d.1),
         t => open_ended(&variant(c, t - LOOKS)),
     }
 }
@@ -657,7 +677,8 @@ impl LayerFit<'_> {
                 // Scans: anything over a limit joins its penalty set.
                 let cfg = self.config(&vars, &u);
                 let mut over = 0;
-                for (at, set) in sets.folds.iter_mut().enumerate() {
+                let looks = ELSEWHERE + other_displays(&cfg).len();
+                for (at, set) in sets.folds.iter_mut().enumerate().filter(|(at, _)| *at < looks || (*at == BRIGHT && self.tones == Tones::Steered)) {
                     let c = variant(&cfg, at);
                     let near = fold_scan(&c, self.fold_grid, FOLD_MARGIN);
                     if !near.is_empty() {
@@ -779,12 +800,18 @@ impl LayerFit<'_> {
         fold_scan(c, self.fold_grid, 0.0).len()
     }
 
+    /// Folds under each stock tonescale (0 if they don't matter).
+    fn tone_folds(&self, c: &Config) -> [usize; 13] {
+        TONES.map(|t| if self.tones == Tones::Ignored { 0 } else { self.folds(&with_tone(c, t)) })
+    }
+
     fn gates(&self) -> Gates {
         let (on, no) = (self.cfg, off(&self.cfg));
         Gates {
             error: self.error(&on),
             folds: AMOUNTS.map(|a| self.folds(&at_amount(&on, a))),
-            tones: TONES.map(|t| self.folds(&with_tone(&on, t))),
+            displays: other_displays(&on).iter().map(|d| self.folds(&d.1)).collect(),
+            tones: self.tone_folds(&on),
             reversals: [&on, &no].map(|c| exposure_reversals(c, &self.ring_space, &self.output).len()),
             sharp: [&on, &no].map(|c| roughness(c, &self.ring_space, 33).max(1.1 * self.stock_roughness)),
             cap: self.noise_cap.map(|c| (1.01 * c).max(self.noise_ratios(&on).into_iter().fold(0.0, f64::max))),
@@ -808,8 +835,13 @@ impl LayerFit<'_> {
                 return Some(format!("folds at Hue Shaping Amount {a}"));
             }
         }
-        for (t, n) in TONES.into_iter().zip(g.tones) {
-            if self.folds(&with_tone(c, t)) > n {
+        for ((name, c), n) in other_displays(c).iter().zip(&g.displays) {
+            if self.folds(c) > *n {
+                return Some(format!("folds on another display ({name})"));
+            }
+        }
+        for ((t, n), now) in TONES.into_iter().zip(g.tones).zip(self.tone_folds(c)) {
+            if now > n {
                 return Some(format!("folds with tonescale preset {t}"));
             }
         }
@@ -836,6 +868,7 @@ const TONES: [usize; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 struct Gates {
     error: f64,
     folds: [usize; 5],
+    displays: Vec<usize>,
     tones: [usize; 13],
     /// With Hue Shaping on, and off.
     reversals: [usize; 2],

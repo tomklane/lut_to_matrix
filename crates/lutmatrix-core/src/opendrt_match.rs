@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::difference::{Metric, Scorer};
-use crate::hue_layers::{self, with_tone, LayerFit};
+use crate::hue_layers::{self, with_tone, LayerFit, Tones};
 use crate::hue_spline::{self, SplineFit};
 use crate::gray_axis::{GrayAxis, GrayPoint, WhiteReading, VISIBLE_DUV};
 use crate::lut::{Interpolation, Transform};
@@ -174,6 +174,10 @@ pub fn fold_grid(ring_space: &InputSpace, output: &OutputSpace, hues: usize, sat
 /// Step of [`fold_measure`] in DI code (≈ 1/18 stop): local, and large enough that f32
 /// rounding stays well below the differences.
 const FOLD_STEP: f32 = 4e-3;
+/// The longer step, and the code change below which a channel gets it (f32 codes near 1 are
+/// 6e-8 apart, and OpenDRT's stages add to that).
+const LONG_STEP: f32 = 3e-2;
+const WEAK: f64 = 1e-3;
 
 /// Normalised Jacobian determinant of OpenDRT at input `p` (DI): det(J) / (‖J‖²_F/3)^{3/2},
 /// 1 for a uniform scale, ≤ 0 where neighbouring colours fold over (swap order). Central
@@ -185,20 +189,58 @@ pub fn fold_measure(drt: &OpenDrt, p: [f32; 3]) -> Option<f64> {
     fold_measures(drt, &[p])[0]
 }
 
-/// `c` without the final clamp to 0–1.
+/// `c` without the final clamp to 0–1. "Rec.2020 (P3 Limited)" also clips to P3 before it goes to
+/// Rec.2020, where the codes don't show it; as P3 they do, and the colours are the same (D73).
 pub(crate) fn open_ended(c: &Config) -> Config {
-    Config { clamp: false, ..*c }
+    let display_gamut = match c.display_gamut {
+        DrtGamut::Rec2020P3Limited => DrtGamut::P3D65,
+        g => g,
+    };
+    Config { clamp: false, display_gamut, ..*c }
+}
+
+/// `c` on the other displays a preset is shown on, with their names: HDR (1000 nits, the most
+/// OpenDRT's slider gives; P3-D65 PQ, whose colours Rec.2020 (P3 Limited) shares) and Rec.709.
+/// Whatever display the LUT is for, folds are looked for on these too: in HDR there may be none,
+/// for Rec.709 the fit does what it can (D73).
+pub(crate) fn other_displays(c: &Config) -> Vec<(&'static str, Config)> {
+    let p3 = matches!(c.display_gamut, DrtGamut::P3D65 | DrtGamut::Rec2020P3Limited);
+    let mut v = Vec::new();
+    if !(p3 && c.peak_nits == 1000.0) {
+        v.push(("HDR, 1000 nits", Config { display_gamut: DrtGamut::P3D65, eotf: Eotf::Pq, peak_nits: 1000.0, ..*c }));
+    }
+    if !(c.display_gamut == DrtGamut::Rec709 && c.peak_nits == 100.0) {
+        v.push(("Rec.709", Config { display_gamut: DrtGamut::Rec709, eotf: Eotf::Power24, peak_nits: 100.0, ..*c }));
+    }
+    v
+}
+
+/// `c` on its own display, then in HDR: where it must not fold.
+fn required_displays(c: &Config) -> Vec<Config> {
+    let hdr = other_displays(c).into_iter().map(|d| d.1).filter(|c| c.eotf == Eotf::Pq);
+    std::iter::once(*c).chain(hdr).collect()
+}
+
+/// Folds of `c` over [`required_displays`].
+fn required_folds(c: &Config, grid: &[[f32; 3]]) -> usize {
+    required_displays(c).iter().map(|c| fold_scan(c, grid, 0.0).len()).sum()
 }
 
 /// [`fold_measure`] at many inputs.
 fn fold_measures(drt: &OpenDrt, pts: &[[f32; 3]]) -> Vec<Option<f64>> {
     let mut out = vec![None; pts.len()];
     let drt = &OpenDrt::new(&open_ended(drt.config()));
+    // Code 1 in SDR; in PQ the display's peak is lower (1 is 10,000 nits).
+    let top = 0.998
+        * match drt.config().eotf {
+            Eotf::Pq => crate::spaces::display::pq_inverse_eotf(drt.config().peak_nits as f64) as f32,
+            _ => 1.0,
+        };
     let open: Vec<usize> = drt
         .apply_all(pts)
         .iter()
         .enumerate()
-        .filter(|(_, o)| !o.iter().any(|v| !v.is_finite() || *v <= 0.002 || *v >= 0.998))
+        .filter(|(_, o)| !o.iter().any(|v| !v.is_finite() || *v <= 0.002 || *v >= top))
         .map(|(i, _)| i)
         .collect();
     let around: Vec<[f32; 3]> = open
@@ -211,17 +253,44 @@ fn fold_measures(drt: &OpenDrt, pts: &[[f32; 3]]) -> Vec<Option<f64>> {
             })
         })
         .collect();
-    for (&i, o) in open.iter().zip(drt.apply_all(&around).chunks(6)) {
-        // Rows of the transposed Jacobian (one per input channel); the determinant and the
-        // Frobenius norm are the same.
-        let j: [[f64; 3]; 3] =
-            std::array::from_fn(|k| std::array::from_fn(|c| ((o[2 * k][c] - o[2 * k + 1][c]) / (2.0 * FOLD_STEP)) as f64));
-        let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
-            + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
-        let f2: f64 = j.iter().flatten().map(|v| v * v).sum();
-        out[i] = (f2 > 0.0 && det.is_finite()).then(|| det / (f2 / 3.0).powf(1.5));
+    let slopes = |o: &[[f32; 3]], k: usize, step: f32| -> [f64; 3] {
+        std::array::from_fn(|c| ((o[2 * k][c] - o[2 * k + 1][c]) / (2.0 * step)) as f64)
+    };
+    // Rows of the transposed Jacobian (one per input channel); the determinant and the Frobenius
+    // norm are the same.
+    let mut rows: Vec<[[f64; 3]; 3]> = drt.apply_all(&around).chunks(6).map(|o| std::array::from_fn(|k| slopes(o, k, FOLD_STEP))).collect();
+    // A dark channel of a bright pure colour moves the codes so little that f32 rounding can decide
+    // the sign. Where there seems to be a fold, such a channel is measured again with a longer step.
+    let weak: Vec<(usize, usize)> = (0..open.len())
+        .filter(|&n| volume(&rows[n]).is_some_and(|v| v < FOLD_MARGIN))
+        .flat_map(|n| (0..3).map(move |k| (n, k)))
+        .filter(|&(n, k)| rows[n][k].iter().all(|v| v.abs() * 2.0 * (FOLD_STEP as f64) < WEAK))
+        .collect();
+    let longer: Vec<[f32; 3]> = weak
+        .iter()
+        .flat_map(|&(n, k)| {
+            [LONG_STEP, -LONG_STEP].map(|h| {
+                let mut q = pts[open[n]];
+                q[k] += h;
+                q
+            })
+        })
+        .collect();
+    for (&(n, k), o) in weak.iter().zip(drt.apply_all(&longer).chunks(2)) {
+        rows[n][k] = slopes(o, 0, LONG_STEP);
+    }
+    for (&i, j) in open.iter().zip(&rows) {
+        out[i] = volume(j);
     }
     out
+}
+
+/// det / (‖J‖²_F/3)^{3/2}; None if it isn't a number.
+fn volume(j: &[[f64; 3]; 3]) -> Option<f64> {
+    let det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
+        + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
+    let f2: f64 = j.iter().flatten().map(|v| v * v).sum();
+    (f2 > 0.0 && det.is_finite()).then(|| det / (f2 / 3.0).powf(1.5))
 }
 
 /// The fold scan grid (safety check and fold guard): 180 hues × 50 chroma steps to the
@@ -282,11 +351,15 @@ pub struct Safety {
     /// The same, fewest over the stock looks (with the same display).
     #[serde(default)]
     pub stock_folds: usize,
+    /// Folds on other displays (HDR at 1000 nits, Rec.709), by name. Empty in older reports.
+    #[serde(default)]
+    pub other_displays: Vec<(String, usize)>,
 }
 
 impl Safety {
     pub fn ok(&self) -> bool {
         self.finite_in_range && self.reversals.is_empty() && self.roughness <= 1.5 * self.stock_roughness && self.folds <= self.stock_folds
+            && self.other_displays.iter().all(|d| d.1 == 0)
     }
 }
 
@@ -1239,17 +1312,21 @@ fn match_on_pool(
             _ => (&prob, Vars::new(freeze)),
         };
         let sqrt_w: Vec<f64> = p.samples.iter().map(|s| s.weight.sqrt()).collect();
-        let mut set: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        // By display (0: the LUT's own), then point.
+        let mut set: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
         let mut nset: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut cfg = cfg0;
         let per_exposure = FOLD_HUES * FOLD_SATS;
         // Folds counted only with the fold guard on; noise excess only with a cap.
-        let count_folds = |c: &Config| if settings.fold_guard { fold_scan(c, &fold_grid_pts, 0.0).len() } else { 0 };
+        let count_folds = |c: &Config| if settings.fold_guard { required_folds(c, &fold_grid_pts) } else { 0 };
         let excess = |c: &Config| cap.map_or(0.0, |t| (cap_scan(c, t).1 - t).max(0.0));
         // One refit from `c0` with penalties at the fold points `set` and noise points `nset`.
         type Points = std::collections::BTreeSet<usize>;
-        let refit = |c0: Config, set: &Points, nset: &Points, weight: f64, nweight: f64, step: f64| -> Config {
-            let pts: Vec<[f32; 3]> = set.iter().map(|&i| fold_grid_pts[i]).collect();
+        let refit = |c0: Config, set: &std::collections::BTreeSet<(usize, usize)>, nset: &Points, weight: f64, nweight: f64, step: f64| -> Config {
+            let pts: Vec<(usize, Vec<[f32; 3]>)> = (0..required_displays(&c0).len())
+                .map(|k| (k, set.iter().filter(|p| p.0 == k).map(|p| fold_grid_pts[p.1]).collect::<Vec<_>>()))
+                .filter(|p| !p.1.is_empty())
+                .collect();
             let nref: Vec<(f64, f64)> = nset.iter().map(|&i| grid_ref[i]).collect();
             let ndi: Vec<[f32; 3]> = nset.iter().flat_map(|&i| grid_di[6 * i..6 * i + 6].iter().copied()).collect();
             let resid = |u: &[f64]| -> Vec<f64> {
@@ -1258,9 +1335,13 @@ fn match_on_pool(
                 hold(&c, &mut r);
                 noise_resid(&c, &mut r);
                 let d = OpenDrt::new(&c);
-                let blocks: Vec<&[[f32; 3]]> = pts.chunks(256).collect();
-                let folds = parallel_map(&blocks, |b| fold_measures(&d, b)).concat();
-                r.extend(folds.iter().map(|v| v.map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
+                let on = required_displays(&c);
+                for (k, pts) in &pts {
+                    let d = OpenDrt::new(&on[*k]);
+                    let blocks: Vec<&[[f32; 3]]> = pts.chunks(256).collect();
+                    let folds = parallel_map(&blocks, |b| fold_measures(&d, b)).concat();
+                    r.extend(folds.iter().map(|v| v.map_or(0.0, |v| weight * (FOLD_MARGIN - v).max(0.0))));
+                }
                 if let Some(t) = cap {
                     r.extend(drt_noise(&d, &ndi).into_iter().zip(&nref).map(|(n, rf)| {
                         let b = ratio(n, *rf).0;
@@ -1294,15 +1375,21 @@ fn match_on_pool(
             }
             let weight = FOLD_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
             let nweight = NOISE_CAP_WEIGHT * 2f64.powi(round.saturating_sub(3) as i32);
-            let bad = if folds > 0 { fold_scan(&cfg, &fold_grid_pts, FOLD_MARGIN) } else { Vec::new() };
-            for i in bad {
+            let bad: Vec<(usize, usize)> = if folds > 0 {
+                let on = required_displays(&cfg);
+                let near = on.iter().enumerate().filter(|(_, c)| !fold_scan(c, &fold_grid_pts, 0.0).is_empty());
+                near.flat_map(|(k, c)| fold_scan(c, &fold_grid_pts, FOLD_MARGIN).into_iter().map(move |i| (k, i))).collect()
+            } else {
+                Vec::new()
+            };
+            for (k, i) in bad {
                 let (e, rest) = (i / per_exposure, i % per_exposure);
                 let (h, s) = ((rest / FOLD_SATS) as i64, (rest % FOLD_SATS) as i64);
                 for dh in -2..=2i64 {
                     for ds in -2..=2i64 {
                         let (h2, s2) = ((h + dh).rem_euclid(FOLD_HUES as i64), s + ds);
                         if (0..FOLD_SATS as i64).contains(&s2) {
-                            set.insert(e * per_exposure + h2 as usize * FOLD_SATS + s2 as usize);
+                            set.insert((k, e * per_exposure + h2 as usize * FOLD_SATS + s2 as usize));
                         }
                     }
                 }
@@ -1356,12 +1443,12 @@ fn match_on_pool(
         if cfg.hue_shape.is_none() || !settings.fold_guard {
             return cfg;
         }
-        let n = fold_scan(&cfg, &fold_grid_pts, 0.0).len();
+        let n = required_folds(&cfg, &fold_grid_pts);
         if n == 0 {
             return cfg;
         }
         let alt = fold_fix(plain, freeze, reused);
-        if fold_scan(&alt, &fold_grid_pts, 0.0).len() < n {
+        if required_folds(&alt, &fold_grid_pts) < n {
             notes.push(format!("Hue Shaping left {n} fold(s) the fold guard couldn't remove; fitted without it"));
             alt
         } else {
@@ -1399,7 +1486,8 @@ fn match_on_pool(
     if settings.hue_layers && cfg.hue_shape.is_some() {
         let cams: Vec<Vec3> = hue_layers::training(&input, &ring_space, &output).into_iter().filter(|c| in_lut(c)).collect();
         let targets: Vec<Vec3> = cams.iter().map(|c| target(&input.encode(c))).collect();
-        let layers = LayerFit {
+        let layers = |tones| LayerFit {
+            tones,
             firm,
             cfg,
             frozen: &frozen,
@@ -1419,7 +1507,16 @@ fn match_on_pool(
             stock_roughness: safety.stock_roughness,
         };
         let key = layer_key("film layers").of(&(cfg, &frozen, settings.hue_shape_noise, cap, firm)).numbers(xyzs(&cams)).numbers(xyzs(&targets));
-        let (r, again) = remember(key, || layers.fit());
+        // A look that folds under other tonescales is fitted again, against that; if that fails as
+        // well, its own match counts, and the report says so.
+        let ((r, held), again) = remember(key, || {
+            let first = layers(Tones::Checked).fit();
+            if !first.as_ref().is_err_and(|e| e.contains("tonescale preset")) {
+                return (first, true);
+            }
+            let second = layers(Tones::Steered).fit();
+            if second.is_ok() { (second, true) } else { (layers(Tones::Ignored).fit(), false) }
+        });
         if again {
             reused.push("Film Layers".into());
         }
@@ -1427,6 +1524,13 @@ fn match_on_pool(
             Ok(c) => {
                 cfg = c;
                 safety = safety_checks(&cfg, &ring_space, &output);
+                let folded: Vec<&str> = (1..TONESCALE_PRESET_LABELS.len())
+                    .filter(|t| !held && fold_scan(&with_tone(&cfg, *t), &fold_grid_pts, 0.0).len() > safety.stock_folds)
+                    .map(|t| TONESCALE_PRESET_LABELS[t])
+                    .collect();
+                if !folded.is_empty() {
+                    notes.push(format!("with these tonescales the look folds some colours; keep its own: {}", folded.join(", ")));
+                }
             }
             Err(e) => notes.push(format!("Hue Shaping without film layers and polynomials: {e}")),
         }
@@ -1485,6 +1589,9 @@ fn match_on_pool(
              gradients), against {} for the stock looks",
             safety.folds, safety.stock_folds
         ));
+    }
+    for (name, n) in safety.other_displays.iter().filter(|d| d.1 > 0) {
+        notes.push(format!("{n} fold(s) when shown on another display: {name}"));
     }
 
     let (score, (l, t, c)) = starts[0];
@@ -1722,6 +1829,7 @@ pub(crate) fn safety_checks(cfg: &Config, ring_space: &InputSpace, output: &Outp
         stock_roughness,
         folds: folds(cfg),
         stock_folds,
+        other_displays: other_displays(cfg).iter().map(|(n, c)| (n.to_string(), folds(c))).collect(),
     }
 }
 
@@ -1763,7 +1871,9 @@ mod tests {
         let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
         assert_eq!((m.start.look, m.start.tonescale, m.start.creative_white), (2, 9, 2), "{}", m.start.description);
         assert!(m.best_preset.mean < 0.05, "preset itself: {:?}", m.best_preset);
-        assert!(m.fitted.mean <= m.best_preset.mean + 1e-6, "{:?}", m.fitted);
+        // Nearly the preset itself: it folds a point or two in HDR at the edge of DaVinci Wide
+        // Gamut, which the fit takes away (D73).
+        assert!(m.fitted.mean < m.best_preset.mean + 0.05, "{:?}", m.fitted);
         assert!((m.config.grey_nits - 12.0).abs() < 0.05, "grey {}", m.config.grey_nits);
         assert!(m.safety.ok(), "{:?}", m.safety);
         // The same transform renders noise as the "LUT" does.
@@ -2160,5 +2270,27 @@ mod tests {
         let old: NoiseReport = serde_json::from_str(r#"{"brightness_p95":1.1,"brightness_max":1.3,"colour_p95":1.0,"colour_max":1.1}"#).unwrap();
         assert!(old.by_stop.is_empty() && old.worst.is_none() && old.brightness_max == 1.3);
         assert!(noise_report(&[]).is_none());
+    }
+
+    /// Neither colours that Rec.2020 (P3 Limited) clips to P3 nor rounding near the peak are folds
+    /// (D73): in HDR as in SDR no stock look has any in a camera's gamut, with its own tonescale or
+    /// another kept to brightness.
+    #[test]
+    fn hdr_has_no_folds() {
+        let ring = InputSpace::new(CameraSpaceId::ArriLogC3Awg3);
+        for gamut in [DisplayGamut::P3D65, DisplayGamut::Rec2020] {
+            for peak in [100.0, 1000.0] {
+                let out = OutputSpace::new(gamut, DisplayTransfer::Pq { peak_nits: peak });
+                let (display_gamut, eotf, peak_nits) = drt_display(&out).unwrap();
+                let grid = fold_scan_grid(&ring, &out);
+                for look in 0..9 {
+                    let c = Config { display_gamut, eotf, peak_nits, ..Config::from_presets(&Presets { look, ..Presets::default() }).unwrap() };
+                    for t in [0, 9] {
+                        let n = fold_scan(&with_tone(&c, t), &grid, 0.0).len();
+                        assert_eq!(n, 0, "look {look}, tonescale {t}, {}", out.name());
+                    }
+                }
+            }
+        }
     }
 }
