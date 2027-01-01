@@ -383,7 +383,7 @@
 
   const odrtScale = $derived(o ? Math.max(o.before.mean, o.after.mean) * 1.05 : 1);
   const odrtSmooth = $derived(o ? o.safety.roughness <= 1.5 * o.safety.stock_roughness : true);
-  const odrtFolds = $derived(o ? (o.safety.folds ?? 0) <= (o.safety.stock_folds ?? 0) : true);
+  const odrtFolds = $derived(o ? (o.safety.folds ?? 0) <= (o.safety.stock_folds ?? 0) && (o.safety.other_displays ?? []).every((d) => d[1] === 0) : true);
   const unused = $derived(a ? a.patches.filter((p) => !p.used) : []);
   const tps = $derived(app.chart.fit.model === "tps");
   const hasTps = $derived(app.chart.fit.model === "tps" || app.chart.fit.model === "matrix_tps");

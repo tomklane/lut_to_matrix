@@ -309,6 +309,8 @@ export interface OpenDrtMatch {
     /** Folds on the fold scan grid, and the fewest for a stock look (absent in older reports). */
     folds?: number;
     stock_folds?: number;
+    /** Folds on other displays (HDR, Rec.709), by name; absent in older reports. */
+    other_displays?: [string, number][];
   };
   /** The fit's noise against the LUT's (absent in older reports). */
   noise?: NoiseReport | null;
@@ -736,7 +738,7 @@ export interface OdrtChartFit {
   swatch_before: [number, number, number][];
   swatch_after: [number, number, number][];
   frozen: string[];
-  safety: { finite_in_range: boolean; reversals: { colour: string; at_stops: number; drop_percent: number }[]; roughness: number; stock_roughness: number; folds?: number; stock_folds?: number };
+  safety: { finite_in_range: boolean; reversals: { colour: string; at_stops: number; drop_percent: number }[]; roughness: number; stock_roughness: number; folds?: number; stock_folds?: number; other_displays?: [string, number][] };
   notes: string[];
   seconds: number;
 }
