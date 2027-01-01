@@ -1312,3 +1312,25 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
   output, led to the loosening above.
 - It doesn't make *look* values agree. How a pair's saturation compares under other tonescales
   (D69) got better for one pair, worse for one and stayed for one, within the scatter of fits.
+
+## D71 — The look starts from one place, too (user request 2026-12-31)
+- After D70 near-twins agreed on the tonescale but not on the look: the refinement started from
+  the three stock looks closest to each LUT, which differ between twins, and OpenDRT's look
+  sliders overlap as its tonescale ones do.
+- **One start:** the mean of the nine stock looks (a module a look has off counts as zero
+  strength), with the tonescale from D70. No choice, so nothing to fall either side of.
+- **A light hold** to it in the look and Hue Shaping fits (10 ΔE per slider range, over the
+  whole sample set), and a firmer pull of Film Layers' refit to the look it starts from (3, was 0.3).
+- Three pairs of near-twins, 0.25.0 → now. Mean difference of a look slider, % of its range:
+  23, 22, 13 → 7, 14, 9. Saturation disagreement (D69, 95th percentile) under Umbra: 20, 15, 14 →
+  15, 13, 15 %; over the 13 stock tonescales: 17, 11, 9 → 12, 10, 9 %.
+- Mean ΔE2000 over ten LUTs 1.28 → 1.27, each within −0.11…+0.07; nine LUTs not used for tuning:
+  one 0.46 closer, the others within ±0.04. One start instead of three also saves time.
+- Tried: holds of 30 in every stage: sliders agree better (6–9 %), match 1.27 → 1.42, saturation no
+  more alike. About 13 % under Umbra looks like the floor of this method. Starting from
+  Standard or Colorful instead of the mean: the same within the scatter.
+- *Smoothing* multiplies the holds, Film Layers' included (Light 3×, Strong 7×). Its own pull was
+  too weak to matter. On two LUTs: look sliders at an end of their range 13 and 11 of 44 → 4 and 3
+  with Strong, for 0.08 and 0.13 ΔE.
+- Frozen values (e.g. brilliance) are still the closest stock preset's. `starts` only counts
+  where D70's tonescale isn't used.

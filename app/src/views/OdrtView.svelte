@@ -229,7 +229,7 @@
         </div>
       </div>
       <div class="row">
-        <div class="label">Smoothing<div class="sub">Pull toward the preset where the LUT has no data</div></div>
+        <div class="label">Smoothing<div class="sub">Holds the look closer to its plain starting point: simpler settings, a little less match</div></div>
         <div class="value">
           <Segmented
             bind:value={app.match.regularization}
@@ -309,7 +309,7 @@
       <div class="row go">
         {#if app.odrtRunning}
           <div class="spinner"></div>
-          <span class="muted">Searching 378 OpenDRT presets, then refining the best {app.match.starts}… {elapsed.toFixed(0)} s</span>
+          <span class="muted">Fitting the tonescale, then the look… {elapsed.toFixed(0)} s</span>
         {:else if app.odrtError}
           <span class="err"><Icon name="warn" /> {app.odrtError}</span>
         {/if}

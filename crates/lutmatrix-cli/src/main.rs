@@ -237,7 +237,8 @@ enum OdrtCmd {
         /// Optimiser iterations per start.
         #[arg(long, default_value_t = 150)]
         iterations: usize,
-        /// Number of preset starts to refine.
+        /// Number of preset starts to refine, for a LUT that is a stock preset or with the
+        /// tonescale frozen; otherwise there is one fixed start.
         #[arg(long, default_value_t = 3)]
         starts: usize,
         /// Do not refit with brilliance frozen when luminance falls with exposure.
