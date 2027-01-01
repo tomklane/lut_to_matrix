@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use lutmatrix_opendrt::{
-    Config, DisplayGamut, Eotf, HueLayers, HueShape, HueSpline, InputGamut, InputOetf, LookParams, ToneTint, OpenDrt, Presets, DCTL_SOURCE,
+    Config, DisplayGamut, Eotf, HueLayers, HueShape, HueSpline, InputGamut, InputOetf, LookParams, ToneTint, Tonescale, OpenDrt, Presets, DCTL_SOURCE,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -376,8 +376,7 @@ fn lut_match_dctl_matches_port() {
         }
         presets.push(LutMatchPreset { name: name.into(), look: LookParams::from_array(&a), grey_nits: grey, source: "test".into(), tone_tint, hue_shape });
     }
-    let tints: Vec<ToneTint> = presets.iter().filter_map(|p| p.tone_tint).collect();
-    let shapes: Vec<HueShape> = presets.iter().filter_map(|p| p.hue_shape).collect();
+    let tinted: Vec<&LutMatchPreset> = presets.iter().filter(|p| p.tone_tint.is_some()).collect();
     let dctl = lut_match_dctl(&presets, "test build").unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("opendrt_lutmatch");
     std::fs::create_dir_all(&dir).unwrap();
@@ -389,9 +388,9 @@ fn lut_match_dctl_matches_port() {
             for display_encoding in [0, 4, 5, 6, 9] {
                 for slider in [10.0f32, 7.0] {
                     // Tone Tint menu: USE LOOK PRESET, Off, each tint; amount 1 or 0.4.
-                    // Hue Shaping menu likewise (USE LOOK PRESET, Off, each shaping; amount 1 or 0.6).
+                    // Hue Shaping menu: USE LOOK PRESET, Off; amount 1 or less.
                     for (tt, amt, hs, hs_amt) in
-                        [(0usize, 1.0f32, 0usize, 1.0f32), (1, 1.0, 1, 1.0), (2, 1.0, 2, 1.0), (3, 0.4, 3, 0.6), (0, 1.0, 3, 1.0), (1, 1.0, 4, 0.35)]
+                        [(0usize, 1.0f32, 0usize, 1.0f32), (1, 1.0, 1, 1.0), (2, 1.0, 0, 1.0), (3, 0.4, 0, 0.6), (4, 1.0, 1, 1.0), (1, 1.0, 0, 0.35)]
                     {
                         let p = Presets { look, tonescale, display_encoding, ..Presets::default() };
                         let mut case = preset_case(String::new(), Presets { look: 0, tonescale: 0, ..p }, |_| {});
@@ -411,15 +410,20 @@ fn lut_match_dctl_matches_port() {
                         match tt {
                             0 => {}
                             1 => case.cfg.tone_tint = None,
-                            k => case.cfg.tone_tint = Some(tints[k - 2]),
+                            k => {
+                                let from = tinted[k - 2];
+                                case.cfg.tone_tint = from.tone_tint;
+                                // Another look's tint sits at the brightness it had there.
+                                let own = look >= 9 && std::ptr::eq(from, &presets[look - 9]);
+                                case.cfg.tint_tone = (!own).then(|| Tonescale::of_look(&from.look, 10.0 * from.lg_scale()));
+                            }
                         }
                         case.cfg.tone_tint_amount = amt;
                         case.cpp.push(("_tt".into(), tt as f64));
                         case.cpp.push(("_tt_amt".into(), amt as f64));
                         match hs {
                             0 => {}
-                            1 => case.cfg.hue_shape = None,
-                            k => case.cfg.hue_shape = Some(shapes[k - 2]),
+                            _ => case.cfg.hue_shape = None,
                         }
                         case.cfg.hue_shape_amount = hs_amt;
                         case.cpp.push(("_hs".into(), hs as f64));
@@ -441,6 +445,12 @@ fn lut_match_dctl_matches_port() {
         worst = worst.max(compare(&case.name, &case.cfg, inp, want, 2e-5));
     }
     eprintln!("LUT Match DCTL vs port: {} cases, worst relative difference {worst:.2e}", cases.len());
+    // Another tonescale leaves a preset's own in place; its own menu entry changes nothing.
+    let p = |tonescale| Presets { look: 9, tonescale, ..Presets::default() };
+    let (own, umbra) = (lut_match_config(&presets, &p(0), 10.0).unwrap(), lut_match_config(&presets, &p(9), 10.0).unwrap());
+    assert_eq!(Config { tonescale: None, ..umbra }, own);
+    assert!(umbra.tonescale.is_some());
+    assert_eq!(lut_match_config(&presets, &p(14), 10.0), Some(own));
     // A preset's tonescale on a stock look is its tonescale and grey, not the look's.
     let std_ts = lut_match_config(&presets, &Presets { look: 0, tonescale: 14, ..Presets::default() }, 10.0).unwrap();
     assert_eq!(std_ts.look.tn_con, presets[0].look.tn_con);

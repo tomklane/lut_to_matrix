@@ -1254,6 +1254,7 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
   (1.20×) → 0.97 (1.25×), 0.89 (1.24×) → 0.80 (1.19×), 1.63 → 1.50 (1.24×).
 
 ## D69 — Looks hold under other tonescales (user report 2026-12-31)
+- **Superseded by D72**, which does this in the rendering; the target stays, for the report.
 - Reported: presets of two nearly identical negative + print combinations matched alike, but with
   the Umbra tonescale their saturation differed a lot.
 - Cause: OpenDRT's saturation controls work on its tonescale's internal level, and different
@@ -1334,3 +1335,45 @@ Found while checking that D65 and D66 change nothing: with rounding alone change
   with Strong, for 0.08 and 0.13 ΔE.
 - Frozen values (e.g. brilliance) are still the closest stock preset's. `starts` only counts
   where D70's tonescale isn't used.
+
+## D72 — Look, tonescale and tint are interchangeable (user request 2027-01-01)
+- "All things can be interchangeable; start from that, then work within how OpenDRT works."
+  D69–D71 tried to *train* looks to survive OpenDRT's coupling of saturation to tonescale: each
+  fit had to satisfy 14 tonescales with one set of sliders, lost match, and stopped at about 13 %
+  saturation disagreement between near-twins. The coupling is now taken out where it arises.
+- **Tonescale swap** (`swap.rs`, `writer_swap.rs`): a LUT Match look always runs with its own
+  tonescale L. To show it with T, a pixel at level n moves to the exposure where L gives the
+  brightness T gives here, `q = L⁻¹(T(n + Offset of T))`, before Hue Shaping's film layers. This
+  is D69's target built into the rendering, so nothing needs fitting. Level: OpenDRT's norm in the
+  Standard look's rendering space, as D69. All of OpenDRT's curves invert in closed form.
+- **Peak:** L and T reach it at different exposures, and L⁻¹ runs off to infinity there. The
+  brightness looked up bends under the peak above about 0.9 of it (a 32-norm), and the rest is
+  put back on the display light.
+- **Offset** is neutral light in the scene, so it also desaturates shadows, which is part of the
+  look. Tried: T's Offset in place of L's (mean error under Umbra 1.39 ΔE2000 over six presets;
+  brightness of pure colours fell by up to 1 % near black with a tonescale fitted to a log
+  output); L's Offset throughout (1.16, but where T lifts black, noise in it turns into colour and
+  the same fall shows). Now: black is all neutral, and from there the neutral light goes to L's
+  Offset, rising freely but falling at most 0.1 per unit of level (1.36). Faster falls come
+  closer (0.2: 1.26, 0.4: 1.18), but pure colours then start to darken slightly as exposure rises.
+- **No artifacts:** both the coloured and the neutral part of q rise with n (the latter may fall by a tenth),
+  so no two colours meet and every channel of a colour in P3 rises with exposure; tested for pairs of
+  61 tonescales, corners of the fitted range included. Scanned: 14 fitted
+  presets of display looks with the 13 stock tonescales and each other's: no folds and no falling
+  brightness in SDR, and no sharper than with their own beyond a few per cent. At 1000 nits presets
+  fitted for SDR fold some colours with their own tonescale already; swapped, between 0.6 and 2.5 times as
+  many, against 1.1 to 70 times as many before. For HDR, fit to an HDR LUT.
+- **Tone Tint** works on OpenDRT's tonescale level, so on another look a tint slid to another
+  brightness. A tint from another preset now takes the level at which its own tonescale shows
+  the brightness shown here.
+- **Hue Shaping is part of the look.** They are fitted together (Film Layers refit the look
+  values), so a shaping on another look never meant anything. The menu keeps USE LOOK PRESET and Off.
+- Stock looks are untouched: there the coupling is OpenDRT's design. A preset's own entry in the
+  Tonescale Preset menu is its own tonescale and isn't swapped.
+- **Fitting** only needs the look's own tonescale again. D69's terms, weight and setting are gone;
+  the final fold check under the 13 tonescales stays, and so does the report's error under each.
+- Results. Six presets of near-twins, 0.26.0 → now, mean ΔE2000 over the 13 stock tonescales:
+  1.47 → 1.21. Saturation disagreement under Umbra (95th percentile) 15, 13, 15 → 15, 10, 15 %; it is 11, 8, 7 %
+  with their own tonescales, so that much is the fits themselves. Without refitting, a pair
+  saved before D69: 29 → 17 %, 2.31 → 2.04 ΔE under Umbra. With their own tonescale, nine LUTs not used for
+  tuning: 1.30 → 1.12 on average.

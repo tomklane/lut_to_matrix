@@ -173,6 +173,10 @@ pub struct Config {
     /// Tone Tint (None: off, as stock OpenDRT).
     #[serde(default)]
     pub tone_tint: Option<ToneTint>,
+    /// The tonescale the Tone Tint was fitted with, when it isn't the look's (D72): the tint
+    /// then sits at the brightness it had there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint_tone: Option<crate::swap::Tonescale>,
     /// Tone Tint Amount, 0…1.
     #[serde(default = "one")]
     pub tone_tint_amount: f32,
@@ -182,6 +186,10 @@ pub struct Config {
     /// Hue Shaping Amount, 0…1.
     #[serde(default = "one")]
     pub hue_shape_amount: f32,
+    /// Show the look with this tonescale instead of its own, its colour kept (D72). None: its
+    /// own, as stock OpenDRT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tonescale: Option<crate::swap::Tonescale>,
 }
 
 /// The DCTL's preset menus.
@@ -276,9 +284,11 @@ impl Config {
             eotf,
             clamp: true,
             tone_tint: None,
+            tint_tone: None,
             tone_tint_amount: 1.0,
             hue_shape: None,
             hue_shape_amount: 1.0,
+            tonescale: None,
         })
     }
 }

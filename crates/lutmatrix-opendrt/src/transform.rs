@@ -9,6 +9,7 @@
 use std::f32::consts::PI;
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Sub};
 
+use crate::swap::{Curve, Swap};
 use crate::params::{Config, DisplayGamut, Eotf, InputGamut, InputOetf, LookParams, ToneTint, TONE_TINT_LO, TONE_TINT_POINTS};
 use crate::tables::*;
 use crate::M3;
@@ -234,7 +235,7 @@ pub(crate) fn compress_hyperbolic_power(x: f32, s: f32, p: f32) -> f32 {
     spowf(x / (x + s), p)
 }
 
-fn compress_toe_quadratic(x: f32, toe: f32, inv: bool) -> f32 {
+pub(crate) fn compress_toe_quadratic(x: f32, toe: f32, inv: bool) -> f32 {
     if toe == 0.0 {
         return x;
     }
@@ -260,8 +261,17 @@ pub(crate) fn compress_toe_cubic(x: f32, m: f32, w: f32, inv: bool) -> f32 {
     }
 }
 
-/// "High exposure adjustment with linear extension" (forward only).
-fn contrast_high(x: f32, p: f32, pv: f32, pv_lx: f32) -> f32 {
+/// "High exposure adjustment with linear extension".
+pub(crate) fn contrast_high(x: f32, p: f32, pv: f32, pv_lx: f32) -> f32 {
+    contrast_high_either(x, p, pv, pv_lx, false)
+}
+
+/// `contrast_high` inverted (`inv` = 1 in the DCTL).
+pub(crate) fn contrast_high_inv(x: f32, p: f32, pv: f32, pv_lx: f32) -> f32 {
+    contrast_high_either(x, p, pv, pv_lx, true)
+}
+
+fn contrast_high_either(x: f32, p: f32, pv: f32, pv_lx: f32, inv: bool) -> f32 {
     let x0 = 0.18 * 2.0f32.powf(pv);
     if x < x0 || p == 1.0 {
         return x;
@@ -271,7 +281,13 @@ fn contrast_high(x: f32, p: f32, pv: f32, pv_lx: f32) -> f32 {
     let x1 = x0 * 2.0f32.powf(pv_lx);
     let k1 = p * s0 * x1.powf(p) / x1;
     let y1 = s0 * x1.powf(p) + o;
-    if x > x1 {
+    if inv {
+        if x > y1 {
+            (x - y1) / k1 + x1
+        } else {
+            ((x - o) / s0).powf(1.0 / p)
+        }
+    } else if x > x1 {
         k1 * (x - x1) + y1
     } else {
         s0 * x.powf(p) + o
@@ -422,14 +438,14 @@ pub(crate) fn tone_tint_peak(t: &ToneTint, amt: f32, display_gamut: DisplayGamut
 }
 
 /// Display gamut and creative whitepoint conversion (`display_gamut_whitepoint`), with
-/// Tone Tint after the creative white when given.
+/// Tone Tint (with its amount and level) after the creative white when given.
 fn display_gamut_whitepoint(
     rgb: F3,
     tsn: f32,
     cwp_lm: f32,
     display_gamut: DisplayGamut,
     cwp: i32,
-    tint: Option<(&ToneTint, f32)>,
+    tint: Option<(&ToneTint, f32, f32)>,
 ) -> F3 {
     use DisplayGamut as G;
     // "First, convert from P3D65 to XYZ D65"
@@ -449,8 +465,8 @@ fn display_gamut_whitepoint(
     rgb = rgb * cwp_f + cwp_neutral * (1.0 - cwp_f);
 
     // Tone Tint (added; not in stock OpenDRT).
-    if let Some((t, amt)) = tint {
-        rgb = tone_tint(rgb, tsn, t, amt);
+    if let Some((t, amt, level)) = tint {
+        rgb = tone_tint(rgb, level, t, amt);
     }
 
     rgb = vdot(display_matrix(display_gamut), rgb);
@@ -458,8 +474,8 @@ fn display_gamut_whitepoint(
     let cwp_norm = creative_white_norm(display_gamut, cwp);
     // "only normalize values affected by range control"
     rgb *= cwp_norm * cwp_f + 1.0 - cwp_f;
-    if let Some((t, amt)) = tint {
-        rgb *= tone_tint_norm(tsn, t, amt, display_gamut);
+    if let Some((t, amt, level)) = tint {
+        rgb *= tone_tint_norm(level, t, amt, display_gamut);
     }
     rgb
 }
@@ -478,6 +494,10 @@ pub struct OpenDrt {
     pub(crate) ts_dsc: f32,
     pub(crate) s_lp100: f32,
     pub(crate) ts_s1: f32,
+    /// Another tonescale than the look's (D72).
+    pub(crate) swap: Option<Swap>,
+    /// The tonescale the Tone Tint belongs to, when it isn't the look's.
+    pub(crate) tint_curve: Option<Curve>,
 }
 
 pub(crate) fn on(v: f32) -> bool {
@@ -542,6 +562,8 @@ impl OpenDrt {
             ts_dsc,
             s_lp100,
             ts_s1,
+            swap: cfg.tonescale.as_ref().map(|t| Swap::new(t, cfg)),
+            tint_curve: cfg.tint_tone.as_ref().map(|t| Curve::new(t, cfg)),
         }
     }
 
@@ -564,7 +586,7 @@ impl OpenDrt {
     }
 
     fn run(&self, input: [f32; 3], key: &mut f32) -> [f32; 3] {
-        let (mut rgb, mut tsn) = self.to_ratios(input);
+        let (mut rgb, mut tsn, m) = self.to_ratios(input);
 
         // Hue Shaping (added; not in stock OpenDRT, D52, D56).
         if let Some(hs) = self.cfg.hue_shape.as_ref() {
@@ -572,13 +594,13 @@ impl OpenDrt {
             rgb = f3(r[0], r[1], r[2]);
             tsn *= l;
         }
-        self.render(rgb, tsn, key)
+        self.render(rgb, tsn, m, key)
     }
 
     /// The RGB ratios and tonescale norm after everything in Hue Shaping but its spline,
     /// where the spline works (for fitting the spline: [`OpenDrt::from_ratios`] does the rest).
     pub fn ratios(&self, input: [f32; 3]) -> ([f32; 3], f32) {
-        let (rgb, tsn) = self.to_ratios(input);
+        let (rgb, tsn, _) = self.to_ratios(input);
         let r = [rgb.x, rgb.y, rgb.z];
         match self.cfg.hue_shape.as_ref() {
             Some(hs) => {
@@ -591,10 +613,10 @@ impl OpenDrt {
 
     /// The display code of RGB ratios `r` at norm `tsn` (everything after Hue Shaping).
     pub fn from_ratios(&self, r: [f32; 3], tsn: f32) -> [f32; 3] {
-        self.render(f3(r[0], r[1], r[2]), tsn, &mut 0.0)
+        self.render(f3(r[0], r[1], r[2]), tsn, 1.0, &mut 0.0)
     }
 
-    fn to_ratios(&self, input: [f32; 3]) -> (F3, f32) {
+    fn to_ratios(&self, input: [f32; 3]) -> (F3, f32, f32) {
         let p = &self.p;
         let cfg = &self.cfg;
         let mut rgb = f3(input[0], input[1], input[2]);
@@ -605,6 +627,14 @@ impl OpenDrt {
         // "Convert from input gamut into P3-D65"
         rgb = vdot(&self.in_to_xyz, rgb);
         rgb = vdot(&MATRIX_XYZ_TO_P3D65, rgb);
+
+        // Another tonescale (added; not in stock OpenDRT, D72).
+        let mut m = 1.0;
+        if let Some(s) = &self.swap {
+            let (c, k) = s.apply([rgb.x, rgb.y, rgb.z]);
+            rgb = f3(c[0], c[1], c[2]);
+            m = k;
+        }
 
         // Hue Shaping's film layers (added; not in stock OpenDRT, D57).
         if let Some(l) = cfg.hue_shape.as_ref().and_then(|h| h.layers.as_ref()) {
@@ -623,10 +653,11 @@ impl OpenDrt {
         // "Tonescale Norm"
         let tsn = hypotf3(rgb) / SQRT3;
         // "RGB Ratios"
-        (rgb.map(|v| sdivf(v, tsn)), tsn)
+        (rgb.map(|v| sdivf(v, tsn)), tsn, m)
     }
 
-    fn render(&self, mut rgb: F3, mut tsn: f32, key: &mut f32) -> [f32; 3] {
+    /// `m`: what [`Swap`] leaves for the display light.
+    fn render(&self, mut rgb: F3, mut tsn: f32, m: f32, key: &mut f32) -> [f32; 3] {
         let p = &self.p;
         let cfg = &self.cfg;
 
@@ -753,6 +784,12 @@ impl OpenDrt {
         let sat_l = rgb.x * rs_w.x + rgb.y * rs_w.y + rgb.z * rs_w.z;
         rgb = f3(sat_l * p.rs_sa - rgb.x, sat_l * p.rs_sa - rgb.y, sat_l * p.rs_sa - rgb.z) / (p.rs_sa - 1.0);
 
+        // A Tone Tint from another look sits at the brightness it was fitted at (D72).
+        let tint_level = match &self.tint_curve {
+            Some(c) => c.tint_level(compress_toe_quadratic(tsn * self.ts_m2, p.tn_toe, false)),
+            None => tsn_const,
+        };
+
         // "Convert to final display gamut and set whitepoint"
         rgb = display_gamut_whitepoint(
             rgb,
@@ -760,7 +797,7 @@ impl OpenDrt {
             p.cwp_lm,
             cfg.display_gamut,
             self.cwp,
-            cfg.tone_tint.as_ref().map(|t| (t, cfg.tone_tint_amount)),
+            cfg.tone_tint.as_ref().map(|t| (t, cfg.tone_tint_amount, tint_level)),
         );
 
         // "Post Brilliance"
@@ -783,6 +820,7 @@ impl OpenDrt {
         tsn *= self.ts_m2; // "scale for inverse toe"
         tsn = compress_toe_quadratic(tsn, p.tn_toe, false);
         tsn *= self.ts_dsc; // "scale for display encoding"
+        tsn *= m;
 
         // "Return from RGB ratios"
         rgb *= tsn;

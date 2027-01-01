@@ -250,13 +250,7 @@
       </div>
       <div class="row">
         <div class="label">
-          Hold with any tonescale<div class="sub">Keeps the look's saturation and hue when you pick another Tonescale Preset in Resolve, and similar LUTs similar. Off can get a little closer with the LUT's own tonescale</div>
-        </div>
-        <div class="value"><Toggle bind:checked={app.match.any_tonescale} label="Hold with any tonescale" /></div>
-      </div>
-      <div class="row">
-        <div class="label">
-          Hue Shaping<div class="sub">Follow the LUT's saturation and hue per hue, beyond OpenDRT's own controls; its own menu in the DCTL. Built so it can't fold or band colours</div>
+          Hue Shaping<div class="sub">Follow the LUT's saturation and hue per hue, beyond OpenDRT's own controls. Part of the look; the DCTL can turn it off or down. Built so it can't fold or band colours</div>
         </div>
         <div class="value"><Toggle bind:checked={app.match.hue_shape} label="Hue Shaping" /></div>
       </div>

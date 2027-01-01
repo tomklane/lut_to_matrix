@@ -24,11 +24,13 @@ pub mod film;
 pub mod poly;
 pub mod shape;
 pub mod spline;
+pub mod swap;
 mod spline_centres;
 pub mod tables;
 mod transform;
 mod wide;
 pub mod writer;
+mod writer_swap;
 
 pub use params::{
     Config, ADDED_DISPLAY_ENCODINGS, DisplayGamut, Eotf, InputGamut, InputOetf, Kind, LookParams, ParamInfo, Presets, ToneParams,
@@ -38,6 +40,7 @@ pub use film::FilmLayers;
 pub use poly::HuePoly;
 pub use shape::{HueLayers, HueShape};
 pub use spline::HueSpline;
+pub use swap::Tonescale;
 pub use transform::OpenDrt;
 
 /// A 3×3 matrix, row-major, as the DCTL's `float3x3`.
