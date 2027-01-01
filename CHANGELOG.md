@@ -6,6 +6,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.27.0] - 2027-01-01
+
+### Changed
+- **Look, tonescale and tint are now interchangeable** in the built DCTL (DECISIONS D72). A LUT
+  Match look always runs with the tonescale it was fitted with; choosing another Tonescale Preset,
+  or moving Display Grey Luminance, changes only the brightness and keeps the look's hue and
+  saturation at every brightness. Before, OpenDRT's saturation moved with the tonescale.
+- Works with presets you already have: build the DCTL again. With *USE LOOK PRESET* they look
+  exactly as before. OpenDRT's own looks are unchanged, with any tonescale.
+- A Tone Tint used with another look sits at the brightness it has in its own LUT.
+- Hue Shaping belongs to its look: the DCTL's menu is *USE LOOK PRESET* or *Off*, and no longer
+  offers other presets' shaping. A node that had one chosen uses the look's own after the rebuild.
+- Matching is faster and closer to the LUT: it no longer has to make the look hold under the 13
+  stock tonescales as well.
+
+### Removed
+- *Hold with any tonescale*: every look does now. `--own-tonescale-only` does nothing and is kept
+  for older scripts.
+
 ## [0.26.0] - 2026-12-31
 
 ### Changed

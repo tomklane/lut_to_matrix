@@ -180,7 +180,7 @@
     <p class="muted">
       Your OpenDRT presets, fitted to LUTs (LUT Match) or to colour charts (Chart). They are stored only on this computer and are not part of the app.
       Build writes OpenDRT with the ticked presets added to its Look Preset menu, in this order, their tonescales added to its Tonescale
-      Preset menu (so a LUT's tonescale can go on any look), and a P3-D65 2.6 power option (“DCI - 2.6 Power / P3-D65”) added to its Display Encoding Preset menu.
+      Preset menu (so a LUT's tonescale can go on any look; on your presets it only changes brightness, the colour stays), and a P3-D65 2.6 power option (“DCI - 2.6 Power / P3-D65”) added to its Display Encoding Preset menu.
     </p>
     <div class="actions">
       {#if list.length}<button class="btn" onclick={startSelecting} disabled={selecting}>Select…</button>{/if}

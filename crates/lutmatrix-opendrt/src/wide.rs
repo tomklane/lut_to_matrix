@@ -618,7 +618,7 @@ impl<'a> Run<'a> {
     }
 
     #[inline(always)]
-    fn to_ratios(&self, input: V3) -> (V3, V) {
+    fn to_ratios(&self, input: V3) -> (V3, V, V) {
         let (p, cfg) = (&self.d.p, &self.d.cfg);
         let mut rgb = match cfg.in_oetf {
             InputOetf::DaVinciIntermediate => [di_decode(input[0]), di_decode(input[1]), di_decode(input[2])],
@@ -626,6 +626,16 @@ impl<'a> Run<'a> {
         };
         rgb = dot(&self.d.in_to_xyz, rgb);
         rgb = dot(&MATRIX_XYZ_TO_P3D65, rgb);
+        let mut m = splat(1.0);
+        if let Some(s) = &self.d.swap {
+            for i in 0..LANES {
+                let (c, k) = s.apply([rgb[0].0[i], rgb[1].0[i], rgb[2].0[i]]);
+                for (v, c) in rgb.iter_mut().zip(c) {
+                    v.0[i] = c;
+                }
+                m.0[i] = k;
+            }
+        }
         if let Some(l) = cfg.hue_shape.as_ref().and_then(|h| h.layers.as_ref()) {
             rgb = film(&l.film, rgb, cfg.hue_shape_amount);
         }
@@ -634,7 +644,7 @@ impl<'a> Run<'a> {
         rgb = each(rgb, |v| l * p.rs_sa + v * (1.0 - p.rs_sa) + p.tn_off);
         let tsn = (rgb[0] * rgb[0] + rgb[1] * rgb[1] + rgb[2] * rgb[2]).max(0.0).sqrt() / 1.732_050_8;
         // `sdivf`: 0 at a norm of 0.
-        (each(rgb, |v| map2(v, tsn, |a, b| if b == 0.0 { 0.0 } else { a / b })), tsn)
+        (each(rgb, |v| map2(v, tsn, |a, b| if b == 0.0 { 0.0 } else { a / b })), tsn, m)
     }
 
     /// Hue Shaping up to its spline.
@@ -654,18 +664,18 @@ impl<'a> Run<'a> {
     #[inline(always)]
     fn apply(&self, input: V3) -> V3 {
         let cfg = &self.d.cfg;
-        let (r, tsn0) = self.to_ratios(input);
+        let (r, tsn0, m) = self.to_ratios(input);
         let (mut r, mut tsn) = self.before_spline(r, tsn0);
         if let Some(s) = cfg.hue_shape.as_ref().and_then(|h| h.spline.as_ref()) {
             let d = spline(s, r, tsn, cfg.hue_shape_amount);
             r = shifted(r, d[0], d[1]);
             tsn = tsn * d[2].exp2();
         }
-        self.render(r, tsn)
+        self.render(r, tsn, m)
     }
 
     #[inline(always)]
-    fn render(&self, mut rgb: V3, mut tsn: V) -> V3 {
+    fn render(&self, mut rgb: V3, mut tsn: V, m: V) -> V3 {
         let (d, p, cfg) = (self.d, &self.d.p, &self.d.cfg);
         let opp = |c: V3| (c[0] - c[2], c[1] - (c[0] + c[2]) / 2.0);
         let (ox, oy) = opp(rgb);
@@ -750,7 +760,11 @@ impl<'a> Run<'a> {
         let w = [p.rs_rw, 1.0 - p.rs_rw - p.rs_bw, p.rs_bw];
         let l = rgb[0] * w[0] + rgb[1] * w[1] + rgb[2] * w[2];
         rgb = each(rgb, |v| (l * p.rs_sa - v) / (p.rs_sa - 1.0));
-        rgb = self.white(rgb, tsn_const);
+        let tint_level = match &d.tint_curve {
+            Some(c) => toe_quadratic(tsn * d.ts_m2, p.tn_toe).map(|y| c.tint_level(y)),
+            None => tsn_const,
+        };
+        rgb = self.white(rgb, tsn_const, tint_level);
 
         if on(p.brlp_enable) {
             let (ox, oy) = opp(rgb);
@@ -763,7 +777,7 @@ impl<'a> Run<'a> {
         if on(p.ptl_enable) {
             rgb = [softplus(rgb[0], p.ptl_c), softplus(rgb[1], p.ptl_m), softplus(rgb[2], p.ptl_y)];
         }
-        tsn = toe_quadratic(tsn * d.ts_m2, p.tn_toe) * d.ts_dsc;
+        tsn = toe_quadratic(tsn * d.ts_m2, p.tn_toe) * d.ts_dsc * m;
         rgb = each(rgb, |v| v * tsn);
         if cfg.display_gamut == DisplayGamut::Rec2020P3Limited {
             rgb = dot(&MATRIX_P3_TO_REC2020, each(rgb, |v| v.max(0.0)));
@@ -783,7 +797,7 @@ impl<'a> Run<'a> {
 
     /// `display_gamut_whitepoint`.
     #[inline(always)]
-    fn white(&self, rgb: V3, tsn: V) -> V3 {
+    fn white(&self, rgb: V3, tsn: V, tint_level: V) -> V3 {
         let cfg = &self.d.cfg;
         let xyz = dot(&MATRIX_P3D65_TO_XYZ, rgb);
         let neutral = match cfg.display_gamut {
@@ -799,13 +813,13 @@ impl<'a> Run<'a> {
         let mut rgb: V3 = [white[0] * f + neutral[0] * g, white[1] * f + neutral[1] * g, white[2] * f + neutral[2] * g];
         let tint = cfg.tone_tint.as_ref();
         if let Some(t) = tint {
-            rgb = tone_tint(rgb, tsn, t, cfg.tone_tint_amount);
+            rgb = tone_tint(rgb, tint_level, t, cfg.tone_tint_amount);
         }
         rgb = dot(display_matrix(cfg.display_gamut), rgb);
         let n = self.cwp_norm * f + 1.0 - f;
         rgb = each(rgb, |v| v * n);
         if tint.is_some() {
-            let k = tsn.max(0.0).min(1.0);
+            let k = tint_level.max(0.0).min(1.0);
             let n = self.tint_peak * k + 1.0 - k;
             rgb = each(rgb, |v| v * n);
         }
@@ -843,7 +857,7 @@ fn apply_body(r: &Run, input: &[[f32; 3]], out: &mut [[f32; 3]]) {
 #[inline(always)]
 fn ratios_body(r: &Run, input: &[[f32; 3]], out: &mut [([f32; 3], f32)]) {
     for (p, o) in input.chunks(LANES).zip(out.chunks_mut(LANES)) {
-        let (v, t) = r.to_ratios(load(p));
+        let (v, t, _) = r.to_ratios(load(p));
         let (v, t) = r.before_spline(v, t);
         for (i, o) in o.iter_mut().enumerate() {
             *o = ([v[0].0[i], v[1].0[i], v[2].0[i]], t.0[i]);
@@ -862,7 +876,7 @@ fn render_body(r: &Run, input: &[([f32; 3], f32)], out: &mut [[f32; 3]]) {
             }
             t[i] = q.1;
         }
-        store(r.render(v.map(V), V(t)), o);
+        store(r.render(v.map(V), V(t), splat(1.0)), o);
     }
 }
 
@@ -930,7 +944,7 @@ mod tests {
     use super::*;
     use crate::shape::HueLayers;
     use crate::spline::HUE_SPLINE_N;
-    use crate::{Config, LookParams, Presets};
+    use crate::{Config, LookParams, Presets, ToneParams, Tonescale};
 
     struct Rng(u64);
     impl Rng {
@@ -1005,6 +1019,14 @@ mod tests {
                 }
                 c.hue_shape = Some(h);
                 c.hue_shape_amount = if n.is_multiple_of(4) { 0.5 } else { 1.0 };
+            }
+            // Another tonescale, and a tint from another look.
+            if n % 4 > 1 {
+                let tone = ToneParams::preset(1 + n % 13).unwrap();
+                c.tonescale = Some(Tonescale { tone, grey_nits: 6.0 + 8.0 * r.next() });
+            }
+            if n % 8 == 3 {
+                c.tint_tone = Some(Tonescale { tone: ToneParams::preset(1 + n % 11).unwrap(), grey_nits: 9.0 });
             }
             out.push(c);
             n += 1;

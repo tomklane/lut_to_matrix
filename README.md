@@ -243,23 +243,24 @@ LUT's gray tint (warm highlights, cool shadows, a print's split tone…) is carr
 preset's **Tone Tint**: a white balance that follows the displayed level, applied right
 after Creative White. The built DCTL has a Tone Tint menu (USE LOOK PRESET, Off, every
 preset's tint) and a Tone Tint Amount slider, so a LUT's tint can go on any look and
-tonescale, or come off.
+tonescale, or come off. A tint follows the displayed brightness, so it stays where the LUT has it.
 **Hue Shaping** (on by default, `--no-hue-shape` to skip) follows the LUT's saturation
 and hue per hue where OpenDRT's own controls can't: chroma, hue and brightness adjusted
 by smooth curves around the hue circle, faded out towards neutral, for shadows and
 highlights. Its limits are chosen so it can never fold colours (swap their order), reverse
 hue or chroma order, or make a colour darker as exposure rises. The DCTL gets a Hue
-Shaping menu (USE LOOK PRESET, Off, every preset's shaping) and an amount slider.
+Shaping menu (USE LOOK PRESET, Off) and an amount slider: it is fitted together with its look,
+so the two are one part and it can't go on another look.
 The **tonescale is fitted first**, to the LUT's grays alone: its controls come in one group at a
 time, always from the same start, and are held lightly to simple settings. The look is then
 fitted on top, from the average of OpenDRT's nine looks and held lightly to it, and can only
 nudge the tonescale. So LUTs that nearly match get similar settings. *Smoothing* (`--reg`)
 holds the look closer to that start.
-**Hold with any tonescale** (on by default, `--own-tonescale-only` to skip): a LUT shows its look
-with one tone curve only, which leaves open what a preset does when Resolve's Tonescale Preset
-menu swaps the curve. So the look is also fitted under the 13 stock tonescales: a colour should
-then have the hue and saturation the LUT gives it at the brightness it is shown at. The report
-gives the mean error under each. It costs a little match with the LUT's own tonescale.
+**Look, tonescale and tint are interchangeable.** A LUT Match look always runs with the tonescale
+it was fitted with. Another one from the Tonescale Preset menu only changes brightness: each
+pixel is moved to the exposure where the look's own tonescale gives the brightness the other one
+gives there, so the look keeps its hue and saturation at every brightness. The report gives the
+mean error under each of the 13 stock tonescales, against what the LUT shows at that brightness.
 **Film Layers** (on by default, `--no-layers` to skip) follow hue warping that changes with
 exposure and saturation, which curves around the hue circle can't. Two film layers mix the
 colour channels in a scale that is linear in the shadows and logarithmic above, as a print
@@ -315,7 +316,8 @@ middle-gray level, used only with *Tonescale Preset = USE LOOK PRESET*; with any
 tonescale every look has the exposure of the *Display Grey Luminance* slider. Each
 preset's tonescale is also appended to the *Tonescale Preset* menu, under the preset's
 name, with its middle-gray level: a LUT's tone curve can go on any look (stock or
-another LUT's), and a LUT's look on any tonescale. It also adds
+another LUT's), and a LUT's look on any tonescale. OpenDRT's own looks work exactly as in
+stock OpenDRT, where the tonescale does affect colour. It also adds
 a *DCI - 2.6 Power / P3-D65* Display Encoding Preset (P3-D65 primaries and white, 2.6
 power, dark surround) at the end of that menu. Install it like any DCTL; use DaVinci
 Wide Gamut / Intermediate in.

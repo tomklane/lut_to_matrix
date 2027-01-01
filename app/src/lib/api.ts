@@ -250,8 +250,6 @@ export interface MatchSettings {
   hue_shape_noise: number;
   /** Never let brightness noise exceed this many times the LUT's (1.2, 1.1, 1.0); null: no cap. */
   noise_cap: number | null;
-  /** Hold the look's colour under the stock tonescales too, for the Tonescale Preset menu. */
-  any_tonescale: boolean;
   /** Refit away folds (neighbouring colours swapping order) the fit leaves. */
   fold_guard: boolean;
   threads: number;
@@ -272,7 +270,6 @@ export const defaultMatchSettings: MatchSettings = {
   tps3d: false,
   hue_shape_noise: 1,
   noise_cap: null,
-  any_tonescale: true,
   fold_guard: true,
   threads: 0,
 };
