@@ -12,8 +12,8 @@
   --control: #ffffff;
   --control-pressed: #e5e5ea;
   --label: #1d1d1f;
-  --label-2: rgba(60, 60, 67, 0.72);
-  --label-3: rgba(60, 60, 67, 0.48);
+  --label-2: rgba(60, 60, 67, 0.8);
+  --label-3: rgba(60, 60, 67, 0.64);
   --separator: rgba(0, 0, 0, 0.1);
   --border: rgba(0, 0, 0, 0.12);
   --accent: #007aff;
@@ -39,8 +39,8 @@
     --control: #3a3a3e;
     --control-pressed: #48484d;
     --label: #f5f5f7;
-    --label-2: rgba(235, 235, 245, 0.68);
-    --label-3: rgba(235, 235, 245, 0.42);
+    --label-2: rgba(235, 235, 245, 0.72);
+    --label-3: rgba(235, 235, 245, 0.54);
     --separator: rgba(255, 255, 255, 0.1);
     --border: rgba(255, 255, 255, 0.14);
     --accent: #0a84ff;
@@ -180,7 +180,7 @@ select {
   text-overflow: ellipsis;
 }
 
-input[type="text"],
+input:is([type="text"], [type="search"]),
 input[type="number"] {
   font: inherit;
   color: var(--label);

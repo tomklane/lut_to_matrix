@@ -44,6 +44,8 @@
     <rect x="5" y="5" width="10" height="10" rx="1.5" />
   {:else if name === "chart"}
     <rect x="2.5" y="4.5" width="15" height="11" rx="1.5" /><path d="M6.5 4.5v11M10 4.5v11M13.5 4.5v11M2.5 10h15" />
+  {:else if name === "refresh"}
+    <path d="M16 8.5A6.3 6.3 0 0 0 4.6 6.8M4 11.5a6.3 6.3 0 0 0 11.4 1.7" /><path d="M4 3.5v3.6h3.6M16 16.5v-3.6h-3.6" />
   {:else if name === "swap"}
     <path d="M4 7h11l-3-3M16 13H5l3 3" />
   {/if}

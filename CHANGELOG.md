@@ -6,6 +6,36 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.0] - 2027-01-02
+
+### Added
+- **Refit** on the Presets tab (DECISIONS D74): fits saved presets again with the current version,
+  from the LUTs they were made from, and shows the old and new matches side by side. Then replace
+  the old presets (names and menu positions stay, and the old ones are backed up), save the new
+  fits beside them, or discard. Presets now remember where their LUTs are; for older ones, or
+  LUTs that have moved, add your LUT folders once. Also `lutmatrix opendrt refit`.
+- **The fit settings open inside the Batch tab**, and can be changed on OpenDRT Match without a LUT
+  open. They are the same settings in all three places.
+- Batch: the spaces a LUT is read with can be corrected (click them); All / None and *Remove all*
+  for every list; a *saved* mark on results already in the library.
+- OpenDRT Match: the LUT's spaces can be changed there.
+
+### Changed
+- *Open LUT…* (Ctrl+O / ⌘O) adds LUTs on the Batch tab. A LUT dropped on Chart or Presets opens in
+  OpenDRT Match, and a preset file dropped on Presets is imported.
+- Small grey text is easier to read, and error messages stay longer and can be dismissed.
+- Exported presets don't contain the folder their LUT is in.
+
+### Fixed
+- Presets: Escape now cancels renaming, and the ticks for the DCTL are kept when you switch
+  tabs or restart. Removing presets warns that the ones after them move up in the DCTL's menus.
+- OpenDRT Match and Chart: the typed preset name and the running time are kept when you switch
+  tabs, a new still no longer keeps the last one's name, and a result made with other settings than
+  those on screen says so.
+- Batch: *Stop* shows that it is stopping and what was left undone, *Fit mismatched LUTs* is
+  remembered, and starting again asks first if fitted results aren't saved.
+- A running match or refit shows in the sidebar from every tab.
+
 ## [0.27.1] - 2027-01-01
 
 ### Changed

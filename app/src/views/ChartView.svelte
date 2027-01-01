@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
   import { api, type PatchReport, type StillSpace } from "../lib/api";
   import { app, curveKey, fmt } from "../lib/state.svelte";
   import { baseName, confirmAsk, copyText, dirName, joinPath, openFile, saveFile, IMAGE_FILTER, DCTL_FILTER } from "../lib/platform";
@@ -340,32 +339,33 @@
 
   /* ---------- OpenDRT preset ---------- */
 
-  let elapsed = $state(0);
-  let timer: ReturnType<typeof setInterval> | undefined;
-  onDestroy(() => clearInterval(timer));
-  let presetName = $state("");
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!app.odrtChartRunning) return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 200);
+    return () => clearInterval(t);
+  });
+  const elapsed = $derived(Math.max(0, (now - app.odrtChartStarted) / 1000));
   const o = $derived(app.odrtChartFit);
 
   async function fitOdrt() {
     if (!a || app.odrtChartRunning) return;
+    app.odrtChartStarted = Date.now();
     app.odrtChartRunning = true;
     app.odrtChartError = null;
-    elapsed = 0;
-    const t0 = Date.now();
-    timer = setInterval(() => (elapsed = (Date.now() - t0) / 1000), 200);
     try {
       app.odrtChartFit = await api.chartOpendrtFit($state.snapshot(app.odrtChart));
-      if (!presetName && app.still) presetName = await api.chartDefaultPresetName(app.still.path);
+      if (!app.odrtChartName && app.still) app.odrtChartName = await api.chartDefaultPresetName(app.still.path);
     } catch (e) {
       app.odrtChartError = String(e);
     } finally {
-      clearInterval(timer);
       app.odrtChartRunning = false;
     }
   }
 
   async function savePreset() {
-    const name = presetName.trim();
+    const name = app.odrtChartName.trim();
     if (!name) return;
     try {
       let replace = false;
@@ -1077,8 +1077,8 @@
             </div>
             {#each o.notes as n}<div class="small muted"><Icon name="info" size={13} /> {n}</div>{/each}
             <div class="saverow">
-              <input type="text" bind:value={presetName} maxlength="60" spellcheck="false" aria-label="Preset name" />
-              <button class="btn primary" onclick={savePreset} disabled={!presetName.trim()}>Save to Library</button>
+              <input type="text" bind:value={app.odrtChartName} maxlength="60" spellcheck="false" aria-label="Preset name" />
+              <button class="btn primary" onclick={savePreset} disabled={!app.odrtChartName.trim() || app.odrtChartRunning}>Save to Library</button>
             </div>
           </div>
         {/if}

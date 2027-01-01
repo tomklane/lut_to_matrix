@@ -1,73 +1,37 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
   import { api, type GrayPoint, type WhiteReading } from "../lib/api";
-  import { app, cameraName, fmt, gamutLabel, metricLabel, transferLabel } from "../lib/state.svelte";
+  import { app, fmt, metricLabel } from "../lib/state.svelte";
   import { confirmAsk } from "../lib/platform";
   import Segmented from "../lib/ui/Segmented.svelte";
-  import Toggle from "../lib/ui/Toggle.svelte";
+  import SpacePicker from "../lib/ui/SpacePicker.svelte";
   import Icon from "../lib/ui/Icon.svelte";
   import DropHere from "./DropHere.svelte";
+  import FitSettings from "./FitSettings.svelte";
 
   let { onopen }: { onopen: () => void } = $props();
 
   const m = $derived(app.odrt && app.odrtForLut === app.lut?.path ? app.odrt : null);
   const metric = $derived(m ? metricLabel(m.metric) : "ΔE");
 
-  type Brl = "auto" | "free" | "frozen";
-  function getBrl(): Brl {
-    if (app.match.freeze.includes("brl")) return "frozen";
-    return app.match.auto_freeze_brilliance ? "auto" : "free";
-  }
-  function setBrl(v: Brl) {
-    app.match.freeze = v === "frozen" ? ["brl"] : [];
-    app.match.auto_freeze_brilliance = v === "auto";
-  }
-  // Noise levels (D55): the first three hold typical noise back (they act through Hue
-  // Shaping); the last three cap the worst colour's brightness noise against the LUT's.
-  type NoiseLevel = "off" | "balanced" | "quieter" | "plus20" | "plus10" | "lut";
-  const noiseLevels: { id: NoiseLevel; label: string; hint: string; shaping: number; cap: number | null; shapeOnly?: boolean }[] = [
-    { id: "off", label: "Off", hint: "No noise check", shaping: 0, cap: null },
-    { id: "balanced", label: "Balanced", hint: "Keeps Hue Shaping from adding noise; typical noise about the LUT's", shaping: 1, cap: null, shapeOnly: true },
-    { id: "quieter", label: "Quieter", hint: "Pushes typical noise a little under the LUT's; a few colours can still be noisier", shaping: 2, cap: null, shapeOnly: true },
-    { id: "plus20", label: "At most +20%", hint: "No colour gets more than 20% more brightness noise than the LUT gives it. Costs a little match, and time", shaping: 1, cap: 1.2 },
-    { id: "plus10", label: "At most +10%", hint: "No colour gets more than 10% more brightness noise than the LUT. Costs some match, and time", shaping: 1, cap: 1.1 },
-    { id: "lut", label: "No more than the LUT", hint: "No colour gets more brightness noise than the LUT gives it. Costs the most match, and time", shaping: 1, cap: 1.0 },
-  ];
-  function getNoise(): NoiseLevel {
-    const cap = app.match.noise_cap ?? null;
-    if (cap !== null) return cap <= 1.0 ? "lut" : cap <= 1.1 ? "plus10" : "plus20";
-    const k = app.match.hue_shape_noise;
-    return k <= 0 ? "off" : k >= 2 ? "quieter" : "balanced";
-  }
-  function setNoise(id: NoiseLevel) {
-    const l = noiseLevels.find((x) => x.id === id)!;
-    app.match.hue_shape_noise = l.shaping;
-    app.match.noise_cap = l.cap;
-  }
-
-  type Effort = "quick" | "standard" | "thorough";
-  const efforts: Record<Effort, [number, number]> = { quick: [40, 2], standard: [150, 3], thorough: [300, 4] };
-  function getEffort(): Effort {
-    return app.match.max_iterations <= 60 ? "quick" : app.match.max_iterations >= 250 ? "thorough" : "standard";
-  }
-  function setEffort(e: Effort) {
-    [app.match.max_iterations, app.match.starts] = efforts[e];
-  }
-
-  let elapsed = $state(0);
-  let timer: ReturnType<typeof setInterval> | undefined;
-  onDestroy(() => clearInterval(timer));
-
-  let presetName = $state("");
+  // Seconds since the running match started; kept in the app, so leaving the tab doesn't lose it.
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!app.odrtRunning) return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 200);
+    return () => clearInterval(t);
+  });
+  const elapsed = $derived(Math.max(0, (now - app.odrtStarted) / 1000));
+  /** The result on screen was made with other spaces or settings. */
+  const outdated = $derived(!!m && !app.odrtRunning && app.odrtWith !== null && app.odrtWith !== app.odrtSetup());
 
   async function run() {
     if (!app.lut || !app.input || !app.output || app.odrtRunning) return;
-    const path = app.lut.path;
+    const { path, file_name } = app.lut;
+    const setup = app.odrtSetup();
+    app.odrtStarted = Date.now();
     app.odrtRunning = true;
     app.odrtError = null;
-    elapsed = 0;
-    const t0 = Date.now();
-    timer = setInterval(() => (elapsed = (Date.now() - t0) / 1000), 200);
     try {
       const r = await api.opendrtFit({
         path,
@@ -77,17 +41,20 @@
       });
       app.odrt = r;
       app.odrtForLut = path;
-      presetName = await api.defaultPresetName(path);
+      app.odrtWith = setup;
+      app.odrtName = await api.defaultPresetName(path);
+      if (app.lut?.path !== path) app.notify(`Matched ${file_name}. Open it again to see and save the result`);
+      else if (app.view !== "opendrt") app.notify(`Matched ${file_name}`);
     } catch (e) {
       app.odrtError = String(e);
+      if (app.view !== "opendrt") app.notify(`${file_name}: ${e}`, "error");
     } finally {
-      clearInterval(timer);
       app.odrtRunning = false;
     }
   }
 
   async function save() {
-    const name = presetName.trim();
+    const name = app.odrtName.trim();
     if (!name) return;
     try {
       let replace = false;
@@ -193,114 +160,41 @@
   const foldsOk = $derived(m ? (m.safety.folds ?? 0) <= (m.safety.stock_folds ?? 0) && elsewhere.every((d) => d[1] === 0) : true);
 </script>
 
-{#if !app.lut}
-  <DropHere {onopen} text="Drop the LUT to match" />
-{:else if app.input && app.output}
-  <div class="page">
-    <p class="intro muted">
-      Fits every OpenDRT look parameter and the grey level so that OpenDRT — fed DaVinci Wide Gamut / Intermediate —
-      reproduces this LUT. Save the result to your library and build an OpenDRT DCTL with it as a Look Preset.
-    </p>
+<div class="page">
+  <p class="intro muted">
+    Fits every OpenDRT look parameter and the grey level so that OpenDRT — fed DaVinci Wide Gamut / Intermediate —
+    reproduces this LUT. Save the result to your library and build an OpenDRT DCTL with it as a Look Preset.
+  </p>
 
-    <div class="group-title">Match</div>
+  <div class="group-title">LUT</div>
+  {#if app.lut && app.input && app.output}
     <div class="group">
       <div class="row">
-        <div class="label">LUT</div>
-        <div class="value"><span class="strong">{app.lut.file_name}</span></div>
+        <div class="label">File</div>
+        <div class="value"><span class="strong">{app.lut.file_name}</span><button class="btn plain" onclick={onopen}>Open…</button></div>
       </div>
       <div class="row">
-        <div class="label">Spaces</div>
+        <div class="label spaces-label">Spaces<div class="sub">As detected; the Matrix tab says why</div></div>
         <div class="value">
-          <span class="muted">{cameraName(app.input, app.catalog)} → {gamutLabel(app.output.gamut, app.catalog)} · {transferLabel(app.output)}</span>
-          <button class="btn plain" onclick={() => (app.view = "matrix")}>Change…</button>
-        </div>
-      </div>
-      <div class="row">
-        <div class="label">Brilliance<div class="sub">Auto freezes it if colours darken as exposure rises</div></div>
-        <div class="value">
-          <Segmented
-            bind:value={getBrl, setBrl}
-            label="Brilliance"
-            options={[
-              { value: "auto", label: "Auto" },
-              { value: "free", label: "Fit" },
-              { value: "frozen", label: "Keep preset" },
-            ]}
+          <SpacePicker
+            input={app.input}
+            output={app.output}
+            disabled={app.odrtRunning}
+            onchange={(c) => {
+              if (c.input) app.input = c.input;
+              if (c.output) app.output = c.output;
+            }}
           />
         </div>
       </div>
-      <div class="row">
-        <div class="label">Smoothing<div class="sub">Holds the look closer to its plain starting point: simpler settings, a little less match</div></div>
-        <div class="value">
-          <Segmented
-            bind:value={app.match.regularization}
-            label="Smoothing"
-            options={[
-              { value: 0, label: "Off" },
-              { value: 0.1, label: "Light" },
-              { value: 0.3, label: "Strong" },
-            ]}
-          />
-        </div>
-      </div>
-      <div class="row">
-        <div class="label">
-          Tone Tint<div class="sub">Carry the LUT's gray tint at every level as its own menu in the DCTL, independent of look and tonescale</div>
-        </div>
-        <div class="value"><Toggle bind:checked={app.match.tone_tint} label="Tone Tint" /></div>
-      </div>
-      <div class="row">
-        <div class="label">
-          Hue Shaping<div class="sub">Follow the LUT's saturation and hue per hue, beyond OpenDRT's own controls. Part of the look; the DCTL can turn it off or down. Built so it can't fold or band colours</div>
-        </div>
-        <div class="value"><Toggle bind:checked={app.match.hue_shape} label="Hue Shaping" /></div>
-      </div>
-      {#if app.match.hue_shape}
-        <div class="row">
-          <div class="label">
-            Film Layers<div class="sub">Follows hue warping that changes with exposure and saturation, as a print film's dyes do. Light on the GPU, and proven never to fold colours</div>
-          </div>
-          <div class="value"><Toggle bind:checked={app.match.hue_layers} label="Film Layers" /></div>
-        </div>
-        <div class="row">
-          <div class="label">
-            TPS3D<div class="sub">Extra pass on top for a closer match. Heavy on the GPU; try it only when the match isn't close enough. Folds are checked for by scanning, not proven absent</div>
-          </div>
-          <div class="value"><Toggle bind:checked={app.match.tps3d} label="TPS3D" /></div>
-        </div>
-      {/if}
-      <div class="row">
-        <div class="label">
-          Noise<div class="sub">
-            {#if !app.match.hue_shape && noiseLevels.find((l) => l.id === getNoise())?.shapeOnly}
-              Works through Hue Shaping, which is off; choose an "At most" level to cap noise without it
-            {:else}
-              {noiseLevels.find((l) => l.id === getNoise())?.hint}
-            {/if}
-          </div>
-        </div>
-        <div class="value">
-          <select bind:value={getNoise, setNoise} aria-label="Noise">
-            {#each noiseLevels as l (l.id)}
-              <option value={l.id} disabled={!app.match.hue_shape && l.shapeOnly}>{l.label}</option>
-            {/each}
-          </select>
-        </div>
-      </div>
-      <div class="row">
-        <div class="label">Effort</div>
-        <div class="value">
-          <Segmented
-            bind:value={getEffort, setEffort}
-            label="Effort"
-            options={[
-              { value: "quick", label: "Quick" },
-              { value: "standard", label: "Standard" },
-              { value: "thorough", label: "Thorough" },
-            ]}
-          />
-        </div>
-      </div>
+    </div>
+  {:else}
+    <div class="drop"><DropHere {onopen} text="Drop the LUT to match" compact /></div>
+  {/if}
+
+  <div class="group-title">Settings</div>
+  <div class="group">
+    <FitSettings disabled={app.odrtRunning} />
       <div class="row go">
         {#if app.odrtRunning}
           <div class="spinner"></div>
@@ -309,12 +203,16 @@
           <span class="err"><Icon name="warn" /> {app.odrtError}</span>
         {/if}
         <span class="grow"></span>
-        <button class="btn primary large" onclick={run} disabled={app.odrtRunning}><Icon name="play" size={14} /> Match OpenDRT</button>
+        {#if !app.lut}<span class="muted">Open a LUT first</span>{/if}
+        <button class="btn primary large" onclick={run} disabled={app.odrtRunning || !app.lut}><Icon name="play" size={14} /> Match OpenDRT</button>
       </div>
     </div>
 
     {#if m}
       <div class="results fade-in" class:stale={app.odrtRunning}>
+        {#if outdated}
+          <div class="outdated"><Icon name="info" /> <span>The spaces or settings have changed since this result.</span> <button class="btn" onclick={run}>Match again</button></div>
+        {/if}
         <div class="group-title">Result — mean {metric} over {m.samples_used} samples · {fmt(m.seconds, m.seconds < 10 ? 1 : 0)} s{#if m.reused?.length}, reusing {m.reused.length} earlier {m.reused.length === 1 ? "step" : "steps"}{/if}</div>
         <div class="card">
           {#each bars as b (b.label)}
@@ -476,16 +374,15 @@
           <div class="row">
             <div class="label">Preset name</div>
             <div class="value">
-              <input type="text" bind:value={presetName} maxlength="60" spellcheck="false" aria-label="Preset name" />
-              <button class="btn primary" onclick={save} disabled={!presetName.trim()}>Save to Library</button>
+              <input type="text" bind:value={app.odrtName} maxlength="60" spellcheck="false" aria-label="Preset name" />
+              <button class="btn primary" onclick={save} disabled={!app.odrtName.trim() || app.odrtRunning}>Save to Library</button>
             </div>
           </div>
         </div>
         <p class="faint small">Presets are kept only on this computer, in your preset library.</p>
       </div>
     {/if}
-  </div>
-{/if}
+</div>
 
 <style>
   .page {
@@ -501,6 +398,24 @@
   }
   .strong {
     font-weight: 500;
+  }
+  .row > .spaces-label {
+    flex: 1 0 170px;
+  }
+  .drop {
+    margin-bottom: 20px;
+  }
+  .outdated {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 16px;
+    padding: 8px 14px;
+    border-radius: var(--radius);
+    background: var(--accent-soft);
+  }
+  .outdated span {
+    flex: 1;
   }
   .row.go {
     min-height: 54px;

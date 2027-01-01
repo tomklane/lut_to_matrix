@@ -346,7 +346,10 @@ export interface NoiseReport {
 }
 export interface PresetRow {
   name: string;
+  /** The day it was saved or last replaced. */
   created: string;
+  /** It has a fit report, so its LUT can be fitted again. */
+  refittable: boolean;
   source_lut: string;
   grey_nits: number;
   error: [string, number] | null;
@@ -358,6 +361,49 @@ export interface PresetRow {
 export interface PresetList {
   dir: string;
   presets: PresetRow[];
+  problems: string[];
+}
+
+/* ---------- refit: saved presets fitted again (D74) ---------- */
+
+/** Where a preset's LUTs are. */
+export interface RefitRow {
+  name: string;
+  /** different: files of that name, but not the LUT the preset was fitted to. */
+  status: "ready" | "different" | "missing" | "never";
+  why: string | null;
+  paths: string[];
+  files: string[];
+  /** The LUT's grays were compared with the preset's report. */
+  proved: boolean;
+  /** The same for presets of the same LUTs. */
+  key: string | null;
+}
+export interface RefitSide {
+  mean: number;
+  p95: number;
+  gray: number;
+  folds: number;
+  safe: boolean;
+}
+export interface RefitResult {
+  name: string;
+  metric: string | null;
+  before: RefitSide | null;
+  after: RefitSide | null;
+  noise: number | null;
+  seconds: number;
+  notes: string[];
+  error: string | null;
+}
+export interface RefitProgress {
+  done: number;
+  total: number;
+  result: RefitResult;
+}
+export interface RefitSaved {
+  /** (the preset refitted, the name its new fit has now). */
+  saved: [string, string][];
   problems: string[];
 }
 
@@ -449,14 +495,18 @@ export interface BatchProgress {
 }
 
 /** Calls `f` for every `batch-pair` event (a pair finished); returns the unlisten function. */
-export async function onBatchPair(f: (p: BatchProgress) => void): Promise<() => void> {
+export const onBatchPair = (f: (p: BatchProgress) => void) => on("batch-pair", f);
+/** The same for `refit-one` (a preset was fitted again). */
+export const onRefitOne = (f: (p: RefitProgress) => void) => on("refit-one", f);
+
+async function on<T>(name: string, f: (p: T) => void): Promise<() => void> {
   if (!inTauri) {
-    const h = (e: Event) => f((e as CustomEvent<BatchProgress>).detail);
-    window.addEventListener("batch-pair", h);
-    return () => window.removeEventListener("batch-pair", h);
+    const h = (e: Event) => f((e as CustomEvent<T>).detail);
+    window.addEventListener(name, h);
+    return () => window.removeEventListener(name, h);
   }
   const { listen } = await import("@tauri-apps/api/event");
-  return listen<BatchProgress>("batch-pair", (e) => f(e.payload));
+  return listen<T>(name, (e) => f(e.payload));
 }
 
 /* ---------- commands ---------- */
@@ -782,10 +832,14 @@ export const api = {
   batchRun: (req: { settings: MatchSettings; check_only: boolean; fit_mismatched: boolean; print_feed: FeedKind | null; cineon_gamut: CineonGamut }) =>
     invoke<BatchView>("batch_run", { req }),
   batchCancel: () => invoke<void>("batch_cancel"),
-  batchResult: (name: string) => invoke<OpenDrtMatch>("batch_result", { name }),
   batchSave: (names: string[], replace: boolean) => invoke<string[]>("batch_save", { names, replace }),
   batchExisting: (names: string[]) => invoke<string[]>("batch_existing", { names }),
   batchExportCsv: (path: string) => invoke<void>("batch_export_csv", { path }),
+  /** Find presets' LUTs (no names: every preset) in `folders`, or among `files` when given. */
+  refitFind: (names: string[], folders: string[], files: string[] = []) => invoke<RefitRow[]>("refit_find", { names, folders, files }),
+  refitRun: (names: string[], settings: MatchSettings) => invoke<RefitResult[]>("refit_run", { names, settings }),
+  refitCancel: () => invoke<void>("refit_cancel"),
+  refitSave: (names: string[], how: "replace" | "copy") => invoke<RefitSaved>("refit_save", { names, how }),
   chartCatalog: () => invoke<ChartCatalog>("chart_catalog"),
   chartLoad: (path: string) => invoke<LoadedStill>("chart_load", { path }),
   chartAnalyze: (req: { path: string; settings: ChartSettings; target: { path: string; space: StillSpace | null } | null }) =>

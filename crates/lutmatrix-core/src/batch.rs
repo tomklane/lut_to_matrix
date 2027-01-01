@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::film::{dedupe, pair_name, Feed, FeedPrint, Stack};
+use crate::film::{dedupe, pair_name, Feed, FeedPrint, Stack, Stage};
 use crate::lut::{Interpolation, Lut, Transform};
 use crate::math::whites;
 use crate::opendrt_match::{match_opendrt, MatchSettings, OpenDrtMatch};
+use crate::refit::{PresetSource, SourceLut};
 use crate::spaces::{InputSpace, OutputSpace};
 
 /// A negative LUT: camera log in, film negative out.
@@ -22,6 +23,8 @@ use crate::spaces::{InputSpace, OutputSpace};
 pub struct Negative {
     pub name: String,
     pub file: String,
+    /// The whole path, remembered in presets saved from the batch (D74).
+    pub path: String,
     pub lut: Lut,
     /// The camera space the negative LUT expects (the stack's input).
     pub input: InputSpace,
@@ -32,6 +35,7 @@ pub struct Negative {
 pub struct Print {
     pub name: String,
     pub file: String,
+    pub path: String,
     pub lut: Lut,
     /// The display the print LUT renders to (the stack's output).
     pub output: OutputSpace,
@@ -44,6 +48,7 @@ pub struct Print {
 pub struct Full {
     pub name: String,
     pub file: String,
+    pub path: String,
     pub lut: Lut,
     pub input: InputSpace,
     pub output: OutputSpace,
@@ -90,6 +95,9 @@ pub struct PairResult {
     /// A print matched on its own: what it was fed.
     #[serde(default)]
     pub print_input: Option<String>,
+    /// The LUT files and spaces (D74); absent in older runs.
+    #[serde(default)]
+    pub luts: Option<PresetSource>,
 }
 
 /// Run each LUT of a pair in order.
@@ -279,7 +287,15 @@ pub fn run(
             Job::Full(f) => (String::new(), f.name.clone(), String::new(), f.file.clone()),
         };
         let full = matches!(job, Job::Full(_));
-        let r = PairResult { name, negative, print, negative_file, print_file, check, result, error, full, print_input };
+        let lut = |path: &str, stage| SourceLut { path: path.into(), stage };
+        let luts = Some(match job {
+            Job::Pair(n, p) => {
+                PresetSource { luts: vec![lut(&n.path, Stage::Negative), lut(&p.path, Stage::Print)], feed: None, input: n.input, output: p.output }
+            }
+            Job::PrintAlone(p) => PresetSource { luts: vec![lut(&p.path, Stage::Print)], feed: Some(p.feed), input: p.feed.input(), output: p.output },
+            Job::Full(f) => PresetSource::full(&f.path, f.input, f.output),
+        });
+        let r = PairResult { name, negative, print, negative_file, print_file, check, result, error, full, print_input, luts };
         on_pair(out.len() + 1, total, &r);
         out.push(r);
     }
@@ -346,8 +362,8 @@ mod tests {
             })
         }));
         (
-            Negative { name: "5219".into(), file: "neg.cube".into(), lut: neg, input },
-            Print { name: "2383v1_Native".into(), file: "print.dat".into(), lut: print, output: out, feed: Feed::default() },
+            Negative { name: "5219".into(), file: "neg.cube".into(), path: "/luts/neg.cube".into(), lut: neg, input },
+            Print { name: "2383v1_Native".into(), file: "print.dat".into(), path: "/luts/print.dat".into(), lut: print, output: out, feed: Feed::default() },
         )
     }
 
@@ -386,7 +402,7 @@ mod tests {
         cancel.store(false, Ordering::Relaxed);
         let full = Full {
             name: "FilmLog_2383v1_Native".into(),
-            file: "LogC34_x.dat".into(),
+            file: "LogC34_x.dat".into(), path: "/luts/full.cube".into(),
             lut: p.lut.clone(),
             input: n.input,
             output: p.output,

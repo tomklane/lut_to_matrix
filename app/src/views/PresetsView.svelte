@@ -4,18 +4,21 @@
   import { app, fmt } from "../lib/state.svelte";
   import { baseName, confirmAsk, dirName, joinPath, openFiles, saveFile } from "../lib/platform";
   import Icon from "../lib/ui/Icon.svelte";
+  import RefitPanel from "./RefitPanel.svelte";
 
   onMount(() => app.refreshPresets());
 
   const list = $derived(app.presets?.presets ?? []);
-  let excluded = $state<Set<string>>(new Set());
+  // Remembered by the app, so switching tabs or restarting keeps the ticks.
+  const excluded = $derived(app.presetsExcluded);
   const chosen = $derived(list.filter((p) => !excluded.has(p.name)));
+  const allIncluded = $derived(chosen.length === list.length);
 
   function toggle(name: string) {
     const s = new Set(excluded);
     if (s.has(name)) s.delete(name);
     else s.add(name);
-    excluded = s;
+    app.presetsExcluded = s;
   }
 
   // Select mode: pick several presets (click, shift-click for a range, or filter and
@@ -72,13 +75,16 @@
     selected = s;
   }
 
+  // A Resolve menu stores a position, not a name.
+  const MENU_NOTE = "Presets after it move up in the next DCTL's menus. In grades that use one of them, check the Look Preset after replacing the DCTL.";
+
   async function removeSelected() {
     const names = list.map((p) => p.name).filter((n) => selected.has(n));
     if (!names.length) return;
     const head = names.slice(0, 3).map((n) => `“${n}”`).join(", ");
     const more = names.length > 3 ? ` and ${names.length - 3} more` : "";
     const what = names.length === 1 ? head : `${names.length} presets (${head}${more})`;
-    if (!(await confirmAsk(`Remove ${what} from your preset library? This can't be undone.`, "Remove presets", `Remove ${names.length}`))) return;
+    if (!(await confirmAsk(`Remove ${what} from your preset library? This can't be undone.\n\n${MENU_NOTE}`, "Remove presets", `Remove ${names.length}`))) return;
     const failed: string[] = [];
     for (const n of names) {
       try {
@@ -91,11 +97,23 @@
     const gone = names.length - failed.length;
     const ex = new Set(excluded);
     for (const n of names) ex.delete(n);
-    excluded = ex;
+    app.presetsExcluded = ex;
     selected = new Set(failed.map((f) => f.slice(0, f.indexOf(":"))));
     if (gone) app.notify(`Removed ${gone} preset${gone === 1 ? "" : "s"}`);
     if (failed.length) app.notify(`Couldn't remove: ${failed.join("; ")}`, "error");
     if (!failed.length) stopSelecting();
+  }
+
+  // Refit: a page of its own on this tab, for all presets or the selected ones.
+  let refitOnly = $state<string[] | null>(null);
+  function openRefit(only: string[] | null) {
+    refitOnly = only;
+    if (only && !app.refit.progress && !Object.keys(app.refit.results).length) {
+      app.refit.ticked = new Set();
+      app.refit.rows = [];
+    }
+    stopSelecting();
+    app.refit.open = true;
   }
 
   const hiddenSelected = $derived([...selected].filter((n) => !shown.some((p) => p.name === n)).length);
@@ -104,12 +122,19 @@
   let renaming = $state<string | null>(null);
   let newName = $state("");
 
-  async function commitRename(name: string) {
+  function focus(el: HTMLInputElement) {
+    el.focus();
+    el.select();
+  }
+  async function endRename(name: string, keep: boolean) {
+    // Closing the field blurs it, which comes back here.
+    if (renaming !== name) return;
     const target = newName.trim();
     renaming = null;
-    if (!target || target === name) return;
+    if (!keep || !target || target === name) return;
     try {
       await api.presetRename(name, target);
+      if (excluded.has(name)) app.presetsExcluded = new Set([...[...excluded].filter((n) => n !== name), target]);
       await app.refreshPresets();
     } catch (e) {
       app.notify(String(e), "error");
@@ -117,7 +142,7 @@
   }
 
   async function remove(name: string) {
-    if (!(await confirmAsk(`Remove “${name}” from your preset library? This can't be undone.`, "Remove preset", "Remove"))) return;
+    if (!(await confirmAsk(`Remove “${name}” from your preset library? This can't be undone.\n\n${MENU_NOTE}`, "Remove preset", "Remove"))) return;
     try {
       await api.presetRemove(name);
       await app.refreshPresets();
@@ -141,21 +166,7 @@
   async function importFiles() {
     const paths = await openFiles([{ name: "Preset or fit", extensions: ["json"] }]);
     if (!paths.length) return;
-    try {
-      const names = await api.presetImport(paths, false);
-      app.notify(`Imported ${names.join(", ")}`);
-    } catch (e) {
-      const msg = String(e);
-      if (msg.includes("already exists") && (await confirmAsk(`${msg}. Replace existing presets with the imported ones?`, "Import presets", "Replace"))) {
-        try {
-          const names = await api.presetImport(paths, true);
-          app.notify(`Imported ${names.join(", ")}`);
-        } catch (e2) {
-          app.notify(String(e2), "error");
-        }
-      } else app.notify(msg, "error");
-    }
-    await app.refreshPresets();
+    await app.importPresets(paths);
   }
 
   async function build() {
@@ -176,14 +187,22 @@
 </script>
 
 <div class="page">
+  {#if app.refit.open}
+    <RefitPanel only={refitOnly} onclose={() => (app.refit.open = false)} />
+  {:else}
   <div class="top">
     <p class="muted">
-      Your OpenDRT presets, fitted to LUTs (LUT Match) or to colour charts (Chart). They are stored only on this computer and are not part of the app.
-      Build writes OpenDRT with the ticked presets added to its Look Preset menu, in this order, their tonescales added to its Tonescale
-      Preset menu (so a LUT's tonescale can go on any look; on your presets it only changes brightness, the colour stays), and a P3-D65 2.6 power option (“DCI - 2.6 Power / P3-D65”) added to its Display Encoding Preset menu.
+      Your OpenDRT presets, fitted to LUTs or colour charts and stored only on this computer. Build writes an OpenDRT DCTL with the
+      ticked presets in its Look Preset menu, in this order, and their tonescales in its Tonescale Preset menu, where they change
+      brightness and leave your presets' colour alone. It also adds a P3-D65 2.6 power display option (“DCI - 2.6 Power / P3-D65”).
     </p>
     <div class="actions">
       {#if list.length}<button class="btn" onclick={startSelecting} disabled={selecting}>Select…</button>{/if}
+      {#if list.some((p) => p.refittable)}
+        <button class="btn" onclick={() => openRefit(null)} disabled={selecting} title="Fit presets again with this version, from their LUTs">
+          {#if app.refit.progress}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if} Refit…
+        </button>
+      {/if}
       <button class="btn" onclick={importFiles}><Icon name="plus" size={14} /> Import…</button>
       <button class="btn primary" onclick={build} disabled={!chosen.length || selecting}><Icon name="export" size={14} /> Build OpenDRT DCTL…</button>
     </div>
@@ -197,6 +216,7 @@
       <button class="btn plain" onclick={() => selectAll(true)} disabled={allShownSelected}>Select {filter.trim() ? "shown" : "all"}</button>
       <button class="btn plain" onclick={() => (selected = new Set())} disabled={!selected.size}>Select none</button>
       <span class="spacer"></span>
+      <button class="btn" onclick={() => openRefit([...selected])} disabled={!selected.size || !!app.refit.progress}>Refit {selected.size || ""}…</button>
       <button class="btn danger" onclick={removeSelected} disabled={!selected.size}><Icon name="trash" size={14} /> Remove {selected.size || ""}…</button>
       <button class="btn" onclick={stopSelecting}>Done</button>
     </div>
@@ -211,6 +231,12 @@
       <button class="btn" onclick={() => (app.view = "opendrt")}>Go to OpenDRT Match</button>
     </div>
   {:else}
+    {#if !selecting && list.length > 1}
+      <label class="all muted">
+        <input type="checkbox" checked={allIncluded} indeterminate={!allIncluded && chosen.length > 0} onchange={() => (app.presetsExcluded = allIncluded ? new Set(list.map((p) => p.name)) : new Set())} />
+        {chosen.length} of {list.length} go in the DCTL
+      </label>
+    {/if}
     <div class="group">
       {#each shown as p, i (p.name)}
         <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
@@ -233,16 +259,16 @@
           {/if}
           <div class="main">
             {#if renaming === p.name}
-              <!-- svelte-ignore a11y_autofocus -->
               <input
                 type="text"
                 bind:value={newName}
-                autofocus
+                use:focus
                 onkeydown={(e) => {
-                  if (e.key === "Enter") commitRename(p.name);
-                  if (e.key === "Escape") renaming = null;
+                  if (e.key === "Enter") endRename(p.name, true);
+                  if (e.key === "Escape") endRename(p.name, false);
                 }}
-                onblur={() => commitRename(p.name)}
+                onblur={() => endRename(p.name, true)}
+                aria-label="Preset name"
               />
             {:else}
               <div class="name">{p.name}</div>
@@ -279,6 +305,7 @@
   {#if app.presets}
     <p class="faint small">Library folder: <span class="selectable mono">{app.presets.dir}</span></p>
   {/if}
+  {/if}
 </div>
 
 <style>
@@ -288,17 +315,28 @@
   }
   .top {
     display: flex;
-    gap: 20px;
-    align-items: flex-start;
-    justify-content: space-between;
+    flex-direction: column;
+    gap: 14px;
     margin-bottom: 18px;
   }
   .top p {
     margin: 0;
-    max-width: 520px;
+    max-width: 700px;
+  }
+  .all {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0 0 8px 14px;
+    width: fit-content;
+  }
+  .actions .spinner {
+    width: 13px;
+    height: 13px;
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     flex: none;
   }
@@ -345,6 +383,7 @@
   }
   .selectbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding: 8px 12px;
@@ -354,7 +393,8 @@
     z-index: 2;
   }
   .selectbar .filter {
-    width: 200px;
+    flex: 1 1 140px;
+    max-width: 220px;
   }
   .spacer {
     flex: 1;

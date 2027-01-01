@@ -50,9 +50,11 @@ Resolve's film looks normally get. The matrix,
 its error statistics and before/after swatches of every sample update as you change
 anything. *Export DCTL…* writes the DCTL plus .json and .txt matrix files; *Copy Matrix*
 puts the 3×3 on the clipboard. *OpenDRT Match* fits OpenDRT to the LUT and saves the
-result to your local preset library; *Presets* builds an OpenDRT DCTL from it (and
-*Select…* there removes several presets at once: click, shift-click, or filter and
-select all). Settings
+result to your local preset library; *Batch* matches many LUTs, with the same fit settings (*Change…*
+opens them there); *Presets* builds an OpenDRT DCTL from the library (and
+*Select…* there removes or refits several presets at once: click, shift-click, or filter and
+select all). *Refit…* fits saved presets again with a newer version of the app: see
+[Refit](#refit-saved-presets). Settings
 are remembered between sessions. Light and dark mode follow the system.
 
 *Chart* matches cameras with a colour chart. Drop a still with a ColorChecker Classic
@@ -322,6 +324,20 @@ stock OpenDRT, where the tonescale does affect colour. It also adds
 a *DCI - 2.6 Power / P3-D65* Display Encoding Preset (P3-D65 primaries and white, 2.6
 power, dark surround) at the end of that menu. Install it like any DCTL; use DaVinci
 Wide Gamut / Intermediate in.
+
+#### Refit saved presets
+
+```sh
+lutmatrix opendrt refit --folder ~/LUTs             # compare old and new; nothing is saved
+lutmatrix opendrt refit --folder ~/LUTs --replace   # or --copy to keep both
+```
+
+Fits presets again from the LUTs they were made from, and measures the old and the new fit the same
+way. Presets remember where their LUTs are; for older ones, or LUTs that have moved, the folders
+you give are searched by file name, and the LUT's grays are compared with the preset's report
+to be sure it is the same one. Replacing keeps the preset's name and its place in the DCTL's
+menus (grades store the position), and keeps the old preset in `opendrt-presets-replaced` beside the library.
+In the app: *Presets → Refit…*.
 
 ### Export a DCTL
 

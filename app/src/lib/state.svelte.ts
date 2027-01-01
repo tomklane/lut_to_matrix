@@ -6,6 +6,7 @@ import {
   defaultMatchSettings,
   defaultSettings,
   onBatchPair,
+  onRefitOne,
   type Analysis,
   type AppInfo,
   type BatchView,
@@ -32,9 +33,11 @@ import {
   type OpenDrtMatch,
   type OutputSpace,
   type PresetList,
+  type RefitResult,
+  type RefitRow,
   type Settings,
 } from "./api";
-import { dirName } from "./platform";
+import { confirmAsk, dirName, LUT_RE } from "./platform";
 import { updates } from "./updates.svelte";
 
 export type View = "matrix" | "opendrt" | "chart" | "batch" | "presets";
@@ -67,8 +70,14 @@ class AppState {
   match = $state<MatchSettings>(structuredClone(defaultMatchSettings));
   odrt = $state<OpenDrtMatch | null>(null);
   odrtForLut = $state<string | null>(null);
+  /** What `odrt` was fitted with (`odrtSetup`), to tell when the settings on screen have moved on. */
+  odrtWith = $state<string | null>(null);
   odrtRunning = $state(false);
+  /** When the running match started (ms). */
+  odrtStarted = $state(0);
   odrtError = $state<string | null>(null);
+  /** The name typed for the fit on screen. */
+  odrtName = $state("");
 
   presets = $state<PresetList | null>(null);
 
@@ -77,6 +86,32 @@ class AppState {
   /** The run in progress: pairs done / total, when it started, the latest pair. */
   batchProgress = $state<{ done: number; total: number; started: number; last: string } | null>(null);
   batchFitMismatched = $state(false);
+  /** Stop was pressed; the LUT being matched is still finished. */
+  batchStopping = $state(false);
+  /** Results saved to the library since the run. */
+  batchSaved = $state(new Set<string>());
+  batchSelected = $state(new Set<string>());
+  batchShowSettings = $state(false);
+
+  /** Presets left out of the DCTL build. */
+  presetsExcluded = $state(new Set<string>());
+
+  /** Refit (D74): its panel on the Presets tab. */
+  refit = $state({
+    open: false,
+    /** Preset names ticked, to fit again or to save. */
+    ticked: new Set<string>(),
+    rows: [] as RefitRow[],
+    finding: false,
+    results: {} as Record<string, RefitResult>,
+    /** What became of each result: the name it was saved as. */
+    saved: {} as Record<string, string>,
+    progress: null as { done: number; total: number; started: number; current: string } | null,
+    stopping: false,
+    showSettings: false,
+  });
+  /** Folders with the user's LUTs, where Refit looks. */
+  lutFolders = $state<string[]>([]);
   /** Prints on their own: the film log they are fed (null: what each LUT says, else Cineon). */
   batchPrintFeed = $state<FeedKind | null>(null);
   batchCineonGamut = $state<CineonGamut>("rec709");
@@ -104,6 +139,8 @@ class AppState {
   odrtChart = $state<OdrtChartSettings>(structuredClone(defaultOdrtChart));
   odrtChartFit = $state<OdrtChartFit | null>(null);
   odrtChartRunning = $state(false);
+  odrtChartStarted = $state(0);
+  odrtChartName = $state("");
   odrtChartError = $state<string | null>(null);
 
   async openStill(path: string) {
@@ -120,6 +157,7 @@ class AppState {
       this.compareStill = null;
       this.odrtChartFit = null;
       this.odrtChartError = null;
+      this.odrtChartName = "";
       this.lastDir = dirName(path);
       this.view = "chart";
       if (!s.found) this.notify("No chart found automatically: click its four corner patches to place it", "error");
@@ -157,7 +195,16 @@ class AppState {
   notify(text: string, kind: "ok" | "error" = "ok") {
     this.toast = { text, kind };
     clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => (this.toast = null), kind === "error" ? 6000 : 3000);
+    this.toastTimer = setTimeout(() => this.dismissToast(), kind === "error" ? 15000 : 4000);
+  }
+  dismissToast() {
+    clearTimeout(this.toastTimer);
+    this.toast = null;
+  }
+
+  /** The LUT, spaces and settings a match would use now. */
+  odrtSetup(): string {
+    return JSON.stringify([this.lut?.path, this.input, this.output, this.match]);
   }
 
   async openLut(path: string) {
@@ -192,10 +239,14 @@ class AppState {
       if (this.batch) this.batch.results = [...this.batch.results.filter((r) => r.name !== p.pair.name), p.pair];
       if (this.batchProgress) this.batchProgress = { ...this.batchProgress, done: p.done, total: p.total, last: p.pair.name };
     });
+    await onRefitOne((p) => {
+      this.refit.results = { ...this.refit.results, [p.result.name]: p.result };
+      if (this.refit.progress) this.refit.progress = { ...this.refit.progress, done: p.done, total: p.total };
+    });
   }
 
   async addToBatch(paths: string[], stage: "negative" | "print" | "full" | null = null) {
-    const luts = paths.filter((p) => /\.(cube|3dl|dat)$/i.test(p));
+    const luts = paths.filter((p) => LUT_RE.test(p));
     if (!luts.length) {
       this.notify("Drop .cube, .3dl or .dat LUTs", "error");
       return;
@@ -207,6 +258,24 @@ class AppState {
       this.notify(String(e), "error");
       this.batch = await api.batchState();
     }
+  }
+
+  async importPresets(paths: string[]) {
+    try {
+      const names = await api.presetImport(paths, false);
+      this.notify(`Imported ${names.join(", ")}`);
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes("already exists") && (await confirmAsk(`${msg}. Replace existing presets with the imported ones?`, "Import presets", "Replace"))) {
+        try {
+          const names = await api.presetImport(paths, true);
+          this.notify(`Imported ${names.join(", ")}`);
+        } catch (e2) {
+          this.notify(String(e2), "error");
+        }
+      } else this.notify(msg, "error");
+    }
+    await this.refreshPresets();
   }
 
   async refreshPresets() {
@@ -233,6 +302,10 @@ class AppState {
       odrtChart: $state.snapshot(this.odrtChart),
       batchPrintFeed: this.batchPrintFeed,
       batchCineonGamut: this.batchCineonGamut,
+      batchFitMismatched: this.batchFitMismatched,
+      batchShowSettings: this.batchShowSettings,
+      presetsExcluded: [...this.presetsExcluded],
+      lutFolders: $state.snapshot(this.lutFolders),
       autoUpdate: updates.auto,
       through: this.through ? $state.snapshot(this.through) : null,
       lastDir: this.lastDir,
@@ -268,6 +341,11 @@ class AppState {
     if (["cineon", "adx10", "film_log"].includes(prefs.batchPrintFeed as string)) this.batchPrintFeed = prefs.batchPrintFeed as FeedKind;
     if (["rec709", "p3_d65", "rec2020", "da_vinci_wide_gamut", "arri_wide_gamut3"].includes(prefs.batchCineonGamut as string))
       this.batchCineonGamut = prefs.batchCineonGamut as CineonGamut;
+    if (typeof prefs.batchFitMismatched === "boolean") this.batchFitMismatched = prefs.batchFitMismatched;
+    if (typeof prefs.batchShowSettings === "boolean") this.batchShowSettings = prefs.batchShowSettings;
+    const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+    this.presetsExcluded = new Set(strings(prefs.presetsExcluded));
+    this.lutFolders = strings(prefs.lutFolders);
     if (typeof prefs.lastDir === "string") this.lastDir = prefs.lastDir;
   }
 }

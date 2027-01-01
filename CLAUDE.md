@@ -40,6 +40,7 @@ crates/lutmatrix-core      all colour math, LUT I/O, fitting, DCTL generation. N
   src/film.rs, batch.rs    film stages, stock names, print feeds (D63); batch matching
   src/hue_spline.rs        fit Hue Shaping's TPS3D part (D56), with its artifact limits
   src/gray_axis.rs         a LUT's gray axis (tint by level)
+  src/refit.rs             fit saved presets again: find their LUTs, compare old and new (D74)
   src/preset_store.rs      the user's local preset library (app data folder)
   src/chart/               colour-chart matching (D38–D47): image reading (TIFF/EXR/PNG/
                            JPEG/DPX), chart detection + sampling, reference patches,
@@ -66,8 +67,11 @@ crates/lutmatrix-core/tests/fixtures   committed reference values
 app/                       Tauri v2 desktop app (D30)
   src/                     Svelte 5 + TS front end: App.svelte, views/, lib/ (api.ts mirrors
                            the Rust types; state.svelte.ts; platform.ts dialogs/clipboard/drops;
-                           mock.ts dev-only backend fed by git-ignored dev-fixtures/)
-  src-tauri/               `lutmatrix-app` crate: commands in src/lib.rs, tauri.conf.json
+                           mock.ts dev-only backend fed by git-ignored dev-fixtures/).
+                           views/FitSettings.svelte + lib/match.ts: the fit settings, shared by
+                           OpenDRT Match, Batch and Refit. What must outlive a tab switch goes in
+                           state.svelte.ts, not in a view
+  src-tauri/               `lutmatrix-app` crate: commands in src/lib.rs, chart.rs, refit.rs; tauri.conf.json
 .github/workflows/ci.yml       tests + clippy on macOS/Windows/Linux (also called by release)
 .github/workflows/release.yml  installers, CLI archives, checks, draft GitHub Release (D31)
 tools/release_notes.py         release notes for a version from CHANGELOG.md
