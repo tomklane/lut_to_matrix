@@ -348,7 +348,7 @@ fn lut_match_dctl_matches_port() {
     let mut rng = Rng(0xD1B5_4A32_D192_ED03);
     let mut presets = Vec::new();
     for (name, grey, tinted, shaped) in
-        [("LUT Match One", 6.3f32, true, true), ("LUT Match Two", 14.7, false, false), ("LUT Match Three", 9.1, true, false), ("LUT Match Four", 8.0, false, true), ("LUT Match Five", 11.2, true, true)]
+        [("LUT Match One", 6.3f32, true, true), ("LUT Match Two", 14.7, false, false), ("LUT Match Three", 9.1, true, false), ("LUT Match Four", 8.0, false, true), ("LUT Match Five", 11.2, true, true), ("LUT Match Night", 0.13, true, true)]
     {
         let mut a = LookParams::preset(rng.index(9)).unwrap().to_array();
         for (k, info) in LookParams::info().iter().enumerate() {

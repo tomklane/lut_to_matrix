@@ -32,7 +32,7 @@ use nalgebra::{DMatrix, DVector};
 use crate::difference::Scorer;
 use crate::hue_spline::{second_difference, sharpness, six_det, uniform, weights, V3};
 use crate::math::{whites, Vec3};
-use crate::opendrt_match::{boxed_step, open_ended, other_displays, code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, roughness, roughness_lines, to_di, Vars, FOLD_MARGIN};
+use crate::opendrt_match::{boxed_step, open_ended, other_displays, code_nits, exposure_reversals, exposure_sweeps, fold_scan, noise_of, noise_six, roughness, roughness_lines, to_di, Vars, GREY, FOLD_MARGIN};
 use crate::sample::{hue_ring, RingLimit, Settings};
 use crate::spaces::{InputSpace, OutputSpace};
 use crate::work::{parallel_map, render};
@@ -303,10 +303,10 @@ impl LayerFit<'_> {
 
     /// The look values fitted: all but the tonescale and creative white, less frozen ones.
     fn vars(&self) -> Vars {
-        let mut v = Vars::new(self.frozen);
+        let mut v = Vars::new(self.frozen, GREY);
         let info = LookParams::info();
         v.look_idx.retain(|&i| !info[i].name.starts_with("tn_") && !info[i].name.starts_with("cwp"));
-        v.grey = false;
+        v.grey = None;
         v.with_hue_shape()
     }
 

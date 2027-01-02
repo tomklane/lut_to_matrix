@@ -756,7 +756,7 @@ fn run_batch(a: BatchArgs) -> Result<(), String> {
             (None, None) => format!(
                 "18% gray → {:.2} nits{}",
                 r.check.gray_nits,
-                if r.check.ok { String::new() } else { format!("  MISMATCH: {}", r.check.problems.join("; ")) }
+                if r.check.ok { r.check.dark.as_ref().map_or(String::new(), |d| format!("  ({d})")) } else { format!("  MISMATCH: {}", r.check.problems.join("; ")) }
             ),
         };
         println!("[{done}/{total}] {:<44} {what}", r.name);

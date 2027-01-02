@@ -764,9 +764,20 @@ pub fn fit_tone_tint(cfg: &Config, grays: &[(f64, Vec3)]) -> Option<ToneTint> {
     Some(ToneTint { lg: std::array::from_fn(|j| at(TONE_TINT_LO as f64 + j as f64).map(|v| v as f32)) })
 }
 
-const GREY_MIN: f64 = 3.0;
-const GREY_MAX: f64 = 25.0;
-const GREY: (f64, f64) = (GREY_MIN, GREY_MAX);
+/// The DCTL's Display Grey Luminance slider, nits: the fit's limits for a normal LUT.
+pub(crate) const GREY: (f64, f64) = (3.0, 25.0);
+/// The fit's limits for Display Grey Luminance. A LUT made dark on purpose (day for night: 18%
+/// gray at 0.2 nits) is under the slider, and gets limits around its own gray (D75); a
+/// preset's gray is a factor on the slider, so the slider still works from there.
+fn grey_limits(measured: f64) -> (f64, f64) {
+    if measured >= GREY.0 {
+        return GREY;
+    }
+    let g = measured.max(GREY_FLOOR);
+    (g / 3.0, (g * 3.0).max(GREY.0))
+}
+/// Below this, 18% gray is black: nothing to fit.
+const GREY_FLOOR: f64 = 0.05;
 /// Weight of the look fits' hold on the look values, per slider range (D71).
 const LOOK_HOLD: f64 = 10.0;
 /// A LUT this close (weighted mean error) to a stock preset is that preset.
@@ -778,7 +789,8 @@ type PresetId = (usize, usize, usize);
 /// The optimisation variables: indices of free look parameters (+ grey) in [0, 1] units.
 pub(crate) struct Vars {
     pub(crate) look_idx: Vec<usize>,
-    pub(crate) grey: bool,
+    /// Display Grey Luminance too, within these limits.
+    pub(crate) grey: Option<(f64, f64)>,
     /// The Hue Shaping coefficients too (when the config has one).
     pub(crate) hue_shape: bool,
 }
@@ -795,7 +807,7 @@ fn fit_min(i: usize) -> f32 {
 }
 
 impl Vars {
-    pub(crate) fn new(freeze: &[String]) -> Vars {
+    pub(crate) fn new(freeze: &[String], grey: (f64, f64)) -> Vars {
         let frozen = |name: &str| freeze.iter().any(|f| name.starts_with(f.as_str()));
         let look_idx = LookParams::info()
             .iter()
@@ -803,7 +815,7 @@ impl Vars {
             .filter(|(_, p)| p.kind == Kind::Float && !frozen(p.name))
             .map(|(i, _)| i)
             .collect();
-        Vars { look_idx, grey: !freeze.iter().any(|f| f == "grey"), hue_shape: false }
+        Vars { look_idx, grey: (!freeze.iter().any(|f| f == "grey")).then_some(grey), hue_shape: false }
     }
 
     pub(crate) fn with_hue_shape(mut self) -> Vars {
@@ -819,8 +831,8 @@ impl Vars {
             .iter()
             .map(|&i| ((a[i] - fit_min(i)) as f64 / (info[i].max - fit_min(i)) as f64).clamp(0.0, 1.0))
             .collect();
-        if self.grey {
-            u.push(((cfg.grey_nits as f64 - GREY_MIN) / (GREY_MAX - GREY_MIN)).clamp(0.0, 1.0));
+        if let Some((lo, hi)) = self.grey {
+            u.push(((cfg.grey_nits as f64 - lo) / (hi - lo)).clamp(0.0, 1.0));
         }
         if let (true, Some(hs)) = (self.hue_shape, cfg.hue_shape.as_ref()) {
             for (v, (lo, hi)) in hs.to_vec().iter().zip(HueShape::bounds()) {
@@ -839,8 +851,8 @@ impl Vars {
         }
         cfg.look = LookParams::from_array(&a);
         let mut k = self.look_idx.len();
-        if self.grey {
-            cfg.grey_nits = (GREY_MIN + u[k] * (GREY_MAX - GREY_MIN)) as f32;
+        if let Some((lo, hi)) = self.grey {
+            cfg.grey_nits = (lo + u[k] * (hi - lo)) as f32;
             k += 1;
         }
         if let (true, Some(hs)) = (self.hue_shape, cfg.hue_shape.as_mut()) {
@@ -1104,11 +1116,12 @@ fn match_on_pool(
     // The LUT's 18% gray, as OpenDRT's Display Grey Luminance (defined at 100 nits).
     let gray = whites::D65.to_xyz() * 0.18;
     let gray_nits = target(&input.encode(&(to_cam * gray))).y;
-    let grey0 = match output.transfer {
+    let grey_lut = match output.transfer {
         DisplayTransfer::Pq { peak_nits } => gray_nits / (1.0 + 0.13 * (peak_nits / 100.0).log2()),
         _ => 100.0 * gray_nits / output.peak_nits(),
-    }
-    .clamp(GREY_MIN, GREY_MAX) as f32;
+    };
+    let grey = grey_limits(grey_lut);
+    let grey0 = grey_lut.clamp(grey.0, grey.1) as f32;
 
     let mut notes = Vec::new();
     if let Some(w) = axis.worst().filter(|w| w.duv > VISIBLE_DUV) {
@@ -1165,7 +1178,7 @@ fn match_on_pool(
     // for a LUT that is a stock preset, or with the tonescale frozen.
     let stock_like = starts.first().is_some_and(|s| s.0 < STOCK_LIKE);
     let first: Option<First> = (!stock_like && !settings.freeze.iter().any(|f| f.starts_with("tn") || f == "grey"))
-        .then(|| tone_first::fit(&base, &own_tone.quarters(7.0), (grey0 as f64, GREY), &output, &scorer));
+        .then(|| tone_first::fit(&base, &own_tone.quarters(7.0), (grey0 as f64, grey), &output, &scorer));
     // Every look starts from the same place, and is held lightly to it (D71).
     let home: Option<Config> = first.as_ref().map(|f| {
         let mut c = preset_config(&base, 0, 0, starts[0].1 .2, f.cfg.grey_nits);
@@ -1177,7 +1190,7 @@ fn match_on_pool(
     let firm = 1.0 + 20.0 * settings.regularization.max(0.0);
     let hold = |c: &Config, r: &mut Vec<f64>| {
         let (Some(f), Some(h)) = (&first, &home) else { return };
-        tone_first::hold(c, f, GREY, r);
+        tone_first::hold(c, f, grey, r);
         let w = LOOK_HOLD * firm;
         let (a, b) = (c.look.to_array(), h.look.to_array());
         for (i, p) in LookParams::info().iter().enumerate().filter(|(_, p)| p.kind == Kind::Float && !p.name.starts_with("tn_")) {
@@ -1193,7 +1206,7 @@ fn match_on_pool(
         None => starts.iter().map(|&(_, (l, t, c))| neutral_modules(preset_config(&base, l, t, c, grey0))).collect(),
     };
     let plain_fit = |freeze: &[String]| -> Config {
-        let vars = Vars::new(freeze);
+        let vars = Vars::new(freeze, grey);
         let mut best: Option<(f64, Config)> = None;
         for &cfg0 in &plain_starts {
             let mut cfg0 = cfg0;
@@ -1288,7 +1301,7 @@ fn match_on_pool(
     let fit_shape = |cfg0: Config, freeze: &[String], dp: &Problem| -> Config {
         let mut c0 = cfg0;
         c0.hue_shape = Some(HueShape::default());
-        let vars = Vars::new(freeze).with_hue_shape();
+        let vars = Vars::new(freeze, grey).with_hue_shape();
         let u0 = vars.to_unit(&c0);
         let sqrt_w: Vec<f64> = dp.samples.iter().map(|s| s.weight.sqrt()).collect();
         let reg = settings.regularization;
@@ -1350,8 +1363,8 @@ fn match_on_pool(
     // above it (less a margin) join a second penalty set.
     let guard = |cfg0: Config, freeze: &[String]| -> Config {
         let (p, vars) = match (&dense, cfg0.hue_shape) {
-            (Some(dp), Some(_)) => (dp, Vars::new(freeze).with_hue_shape()),
-            _ => (&prob, Vars::new(freeze)),
+            (Some(dp), Some(_)) => (dp, Vars::new(freeze, grey).with_hue_shape()),
+            _ => (&prob, Vars::new(freeze, grey)),
         };
         let sqrt_w: Vec<f64> = p.samples.iter().map(|s| s.weight.sqrt()).collect();
         // By display (0: the LUT's own), then point.
@@ -1897,6 +1910,25 @@ mod tests {
         }
     }
 
+    /// Day for night: 18% gray far under the slider's 3 nits is followed there (D75), and a
+    /// normal LUT keeps the slider's limits.
+    #[test]
+    fn follows_a_day_for_night_gray() {
+        assert_eq!((grey_limits(3.0), grey_limits(30.0)), (GREY, GREY));
+        let mut want = Config::from_presets(&Presets { look: 2, tonescale: 1, ..Presets::default() }).unwrap();
+        want.grey_nits = 0.25;
+        let drt = OpenDrt::new(&want);
+        let lut = FnTransform(move |c: &Vec3| {
+            let o = drt.apply([c.x as f32, c.y as f32, c.z as f32]);
+            Vec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
+        });
+        let input = InputSpace::new(CameraSpaceId::DaVinciIntermediateDwg);
+        let s = MatchSettings { max_iterations: 40, starts: 1, hue_layers: false, ..MatchSettings::default() };
+        let m = match_opendrt(&lut, None, input, rec709(), &s).unwrap();
+        assert!(m.fitted.mean < 0.5 && m.config.grey_nits < 0.5, "{:?}, grey {}", m.fitted, m.config.grey_nits);
+        assert!(m.safety.ok(), "{:?}", m.safety);
+    }
+
     /// A "LUT" that *is* an OpenDRT preset (Sylvan look, Umbra tonescale, 12 nits grey)
     /// fed DWG/DI: the search must find it and the fit must reproduce it.
     #[test]
@@ -2002,7 +2034,7 @@ mod tests {
     #[test]
     fn fits_keep_purity_compress_low_soft() {
         let base = Config::from_presets(&Presets::default()).unwrap();
-        let vars = Vars::new(&[]);
+        let vars = Vars::new(&[], GREY);
         let cfg = vars.apply(&base, &vec![0.0; vars.to_unit(&base).len()]);
         assert!(cfg.look.ptl_c >= PTL_FLOOR && cfg.look.ptl_m >= PTL_FLOOR && cfg.look.ptl_y >= PTL_FLOOR);
         let stock_min = (0..LOOK_PRESET_LABELS.len())

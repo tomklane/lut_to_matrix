@@ -23,7 +23,7 @@ use super::fit::Exposure;
 use super::{srgb8, ChartAnalysis};
 use crate::difference::{Metric, Scorer};
 use crate::math::{whites, Vec3};
-use crate::opendrt_match::{bounded_lm, safety_checks, to_di, Safety, Vars, NEUTRAL};
+use crate::opendrt_match::{bounded_lm, safety_checks, to_di, Safety, Vars, GREY, NEUTRAL};
 use crate::spaces::{CameraSpaceId, DisplayGamut, DisplayTransfer, InputSpace, OutputSpace};
 
 /// Display encodings offered for chart presets: (OpenDRT Display Encoding Preset index,
@@ -198,7 +198,7 @@ pub fn fit_opendrt_chart(a: &ChartAnalysis, s: &OdrtChartSettings) -> Result<Odr
     }
     let ring_space = InputSpace::new(CameraSpaceId::ArriLogC3Awg3);
     let run = |frozen: &[String]| -> Config {
-        let vars = Vars::new(frozen);
+        let vars = Vars::new(frozen, GREY);
         let u0 = vars.to_unit(&cfg0);
         let reg = s.regularization;
         let resid = |u: &[f64]| -> Vec<f64> {
