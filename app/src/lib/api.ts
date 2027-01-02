@@ -450,6 +450,8 @@ export interface PairCheck {
   outside_percent: number;
   ok: boolean;
   problems: string[];
+  /** 18% gray is far darker than normal: fine for day for night (D75). */
+  dark?: string | null;
 }
 export interface PairSummary {
   name: string;

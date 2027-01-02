@@ -188,7 +188,21 @@
       });
       const done = app.batch.results;
       const fitted = done.filter((r) => r.fitted !== null).length;
-      if (!checkOnly) app.notify(app.batchStopping && done.length < total ? `Batch stopped: ${fitted} fitted, ${total - done.length} not done` : `Batch finished: ${fitted} fitted`);
+      if (!checkOnly) {
+        const skipped = done.filter((r) => r.error?.startsWith("skipped")).length;
+        const failed = done.filter((r) => r.error).length - skipped;
+        const line = [
+          `${app.batchStopping && done.length < total ? "Batch stopped" : "Batch finished"}: ${fitted} fitted`,
+          skipped && `${skipped} skipped`,
+          failed && `${failed} failed`,
+          done.length < total && `${total - done.length} not done`,
+        ]
+          .filter(Boolean)
+          .join(", ");
+        // Nothing fitted: say why, rather than leave it to a tooltip.
+        const why = !fitted && done.find((r) => r.error)?.error;
+        app.notify(why ? `${line}.\n${why.replace(/^skipped: /, "")}` : line, why ? "error" : "ok");
+      }
     } catch (e) {
       app.notify(String(e), "error");
       app.batch = await api.batchState();
@@ -203,6 +217,9 @@
   }
 
   /* ---------- results ---------- */
+
+  /** Two decimals for a dark LUT's gray. */
+  const nits = (v: number) => fmt(v, v < 1 ? 2 : 1);
 
   type Key = "name" | "fitted" | "gray" | "noise" | "stock" | "grey_nits";
   let sortKey = $state<Key>("fitted");
@@ -469,7 +486,7 @@
       {/if}
     {/if}
     <div class="row">
-      <div class="label">Fit mismatched LUTs<div class="sub">Pairs or LUTs whose 18% gray lands far off, or that clip between the stages, are skipped unless this is on</div></div>
+      <div class="label">Fit mismatched LUTs<div class="sub">Pairs or LUTs whose 18% gray comes out black or far too bright, or that clip between the stages, are skipped unless this is on. Dark ones (day for night) are fitted either way</div></div>
       <div class="value"><Toggle bind:checked={app.batchFitMismatched} label="Fit mismatched LUTs" disabled={running} /></div>
     </div>
     <div class="row go">
@@ -543,7 +560,7 @@
             >{r.noise ? `×${fmt(r.noise.brightness_p95, 2)}` : "—"}</span
           >
           <span class="num faint">{r.stock !== null ? fmt(r.stock) : "—"}</span>
-          <span class="num">{r.grey_nits !== null ? `${fmt(r.grey_nits, 1)}` : `${fmt(r.check.gray_nits, 1)}*`}</span>
+          <span class="num">{r.grey_nits !== null ? nits(r.grey_nits) : `${nits(r.check.gray_nits)}*`}</span>
           <span class="checks">
             {#if r.error}
               <span class="bad" title={r.error}><Icon name="warn" size={13} /> {r.error.startsWith("skipped") ? "skipped" : "failed"}</span>
@@ -551,6 +568,8 @@
               <span class="bad" title={r.check.problems.join("\n")}><Icon name="warn" size={13} /> mismatch</span>
             {:else if r.safety_ok === false}
               <span class="bad"><Icon name="warn" size={13} /> safety</span>
+            {:else if r.check.dark}
+              <span class="dark" title={r.check.dark}><Icon name="info" size={13} /> dark</span>
             {:else}
               <span class="good"><Icon name="check" size={13} /> ok</span>
             {/if}
@@ -572,6 +591,7 @@
               </div>
             {/if}
             {#each r.check.problems as pr}<div class="bad">{pr}</div>{/each}
+            {#if r.check.dark && !r.notes?.includes(r.check.dark)}<div>{r.check.dark}</div>{/if}
             {#if r.error}<div class="bad">{r.error}</div>{/if}
             {#if r.fitted !== null}
               <div>
@@ -931,6 +951,9 @@
     display: inline-flex;
     gap: 4px;
     align-items: center;
+  }
+  .dark {
+    color: var(--label-2);
   }
   .good {
     color: var(--green);
