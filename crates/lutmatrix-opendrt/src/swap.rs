@@ -216,7 +216,24 @@ mod tests {
                 }
             }
         }
+        // Day for night (D75): 18% gray far under the slider's 3 nits.
+        for (grey_nits, con, sh, toe, off, hcon, lcon) in
+            [(0.05, 1.0, 1.0, 0.0, 0.0, 0.6, 2.0), (0.12, 1.2, 1.0, 0.0, 0.001, 0.57, 1.85), (0.4, 1.1, 0.5, 0.026, 0.008, -0.65, 0.0), (1.5, 1.8, 0.2, 0.05, 0.02, -1.0, 1.0)]
+        {
+            let tone = ToneParams {
+                tn_con: con, tn_sh: sh, tn_toe: toe, tn_off: off,
+                tn_hcon_enable: 1.0, tn_hcon: hcon, tn_hcon_pv: 1.0, tn_hcon_st: 3.0,
+                tn_lcon_enable: 1.0, tn_lcon: lcon, tn_lcon_w: 0.6,
+            };
+            v.push(Tonescale { tone, grey_nits });
+        }
         v
+    }
+
+    /// Every `n`th of [`tonescales`], and always the four day-for-night ones at the end.
+    fn some(all: &[Tonescale], n: usize) -> impl Iterator<Item = (usize, &Tonescale)> {
+        let night = all.len() - 4;
+        all.iter().enumerate().filter(move |(k, _)| k % n == 0 || *k >= night)
     }
 
     fn di(x: f32) -> f32 {
@@ -248,8 +265,8 @@ mod tests {
     fn grays_are_the_new_tonescale() {
         let all = tonescales();
         for (peak, eotf) in [(100.0, Eotf::Power24), (400.0, Eotf::Pq), (1000.0, Eotf::Pq)] {
-            for (k, own) in all.iter().enumerate().step_by(5) {
-                for (j, new) in all.iter().enumerate().step_by(3) {
+            for (k, own) in some(&all, 5) {
+                for (j, new) in some(&all, 3) {
                     let mut c = Config { eotf, peak_nits: peak, grey_nits: own.grey_nits, ..Config::default() };
                     own.tone.apply_to(&mut c.look);
                     let mut n = Config { grey_nits: new.grey_nits, ..c };
@@ -271,8 +288,8 @@ mod tests {
     fn the_move_only_rises() {
         let cfg = Config::default();
         let all = tonescales();
-        for own in all.iter().step_by(4) {
-            for new in all.iter().step_by(3) {
+        for (_, own) in some(&all, 4) {
+            for (_, new) in some(&all, 3) {
                 let (o, n) = (Curve::new(own, &cfg), Curve::new(new, &cfg));
                 let mut last = 0.0f32;
                 for i in 0..=800 {
@@ -289,10 +306,10 @@ mod tests {
     #[test]
     fn channels_rise_with_exposure() {
         let all = tonescales();
-        for (k, own) in all.iter().enumerate().step_by(4) {
+        for (k, own) in some(&all, 4) {
             let mut cfg = Config { grey_nits: own.grey_nits, peak_nits: [100.0, 1000.0][k / 4 % 2], ..Config::default() };
             own.tone.apply_to(&mut cfg.look);
-            for new in all.iter().step_by(3) {
+            for (_, new) in some(&all, 3) {
                 let s = Swap::new(new, &cfg);
                 for c in [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.7, 0.5]] {
                     let mut last = [0.0f32; 3];
@@ -314,8 +331,8 @@ mod tests {
     #[test]
     fn extremes_are_finite() {
         let all = tonescales();
-        for own in all.iter().step_by(7) {
-            for new in all.iter().step_by(3) {
+        for (_, own) in some(&all, 7) {
+            for (_, new) in some(&all, 3) {
                 let mut c = Config { tonescale: Some(*new), grey_nits: own.grey_nits, ..Config::default() };
                 own.tone.apply_to(&mut c.look);
                 let d = OpenDrt::new(&c);

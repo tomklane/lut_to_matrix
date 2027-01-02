@@ -6,6 +6,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.28.1] - 2027-01-01
+
+### Fixed
+- **Day-for-night LUTs can be matched** (DECISIONS D75). Batch took their very dark 18% gray for
+  a mismatch and skipped them; now they are fitted, marked *dark*. And the fit could not put
+  gray below 3 nits, so such LUTs matched badly (mean ΔE2000 4–9 instead of about 1).
+- Batch says why when nothing was fitted, and how many LUTs were skipped or failed.
+
 ## [0.28.0] - 2027-01-02
 
 ### Added

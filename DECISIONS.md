@@ -1428,3 +1428,19 @@ Every version fits better, but a saved preset stayed as it was unless its LUTs w
   position, and copies the old file to `opendrt-presets-replaced` beside the library.
 - Presets of the same LUTs are fitted once; the panel says their new fits are the same.
 - Ten presets on hand (six LUT pairs): all traced and proven; mean ΔE2000 1.06–3.06 → 1.04–1.45, none worse.
+
+## D75 — Day-for-night LUTs (0.28.1)
+A day-for-night LUT puts 18% gray at 0.2–0.5 nits on purpose. Batch skipped such LUTs as mismatched, and
+the fit stopped at 3 nits, the lower end of OpenDRT's Display Grey Luminance slider.
+
+- **The fit's gray limits follow the LUT** when its own 18% gray is under 3 nits: from a third of it to three times
+  it (at least 3 nits). Normal LUTs keep 3–25, so their fits don't change. A preset stores its gray as a factor on the
+  slider (`lg_scale`), so the DCTL needs nothing new, and the slider works from there.
+- **Dark is a note, not a mismatch**, from 0.05% to 3% of the display's peak (with nothing clipped between the stages).
+  The cost: a wrong pairing that lands there is now fitted instead of skipped, so the note says what to check
+  unless the file's name says day for night (`D4N`). Blacker, too bright, or clipped is still skipped.
+- Checked: the DCTL against the port with a 0.13-nit preset, every pair of tonescales with four dark ones (grays exact,
+  levels only rise), and three strengths of a day-for-night print behind two negatives: mean ΔE2000 0.87–1.14,
+  no folds on the LUT's display, in HDR or in Rec.709.
+- A day-for-night look under a normal tonescale is as bright as that tonescale, and its tonescale darkens any look: the
+  darkness is the tonescale's (D72).

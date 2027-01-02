@@ -58,6 +58,10 @@ pub struct Full {
 /// display's peak (SDR) or 3–60 nits (PQ). Typical film pairs land near 10%.
 const GRAY_MIN_FRACTION: f64 = 0.03;
 const GRAY_MAX_FRACTION: f64 = 0.40;
+/// Darker than the normal range but above this is a look made dark on purpose, such as day
+/// for night, whose 18% gray sits at 0.2–0.8% of the peak: fitted, with a note (D75). Below,
+/// gray is black, and nothing in the LUT's mid-tones can be matched.
+const GRAY_DARK_FRACTION: f64 = 0.0005;
 
 /// Is this negative/print pairing plausible?
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +78,9 @@ pub struct PairCheck {
     pub outside_percent: f64,
     pub ok: bool,
     pub problems: Vec<String>,
+    /// 18% gray is far darker than normal, which is fine for a day-for-night LUT (D75).
+    #[serde(default)]
+    pub dark: Option<String>,
 }
 
 /// One pair's outcome.
@@ -111,7 +118,7 @@ pub fn check_pair(negative: &Negative, print: &Print, interp: Interpolation) -> 
     let gray = whites::D65.to_xyz() * 0.18;
     let code = negative.input.encode(&(negative.input.xyz_d65_to_rgb() * gray));
     let gray_nits = (print.output.rgb_to_xyz() * print.output.decode(&s.apply_rgb(&code, interp))).y;
-    let problems = gray_problem(gray_nits, &print.output).into_iter().collect::<Vec<_>>();
+    let (mut problems, dark) = check_gray(gray_nits, &print.output, &print.file);
     let (lo, hi) = print.lut.input_domain();
     let print_in = (lo.iter().cloned().fold(f64::INFINITY, f64::min), hi.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
     // Realistic scene colours, not the table's corners (out-of-gamut codes no camera makes).
@@ -142,7 +149,6 @@ pub fn check_pair(negative: &Negative, print: &Print, interp: Interpolation) -> 
         }
     }
     let outside_percent = 100.0 * outside as f64 / used.max(1) as f64;
-    let mut problems = problems;
     if outside_percent > 5.0 {
         problems.push(format!(
             "{outside_percent:.0}% of realistic colours leave the print's input range ({:.3}–{:.3}; the negative \
@@ -150,41 +156,56 @@ pub fn check_pair(negative: &Negative, print: &Print, interp: Interpolation) -> 
             print_in.0, print_in.1, negative_out.0, negative_out.1
         ));
     }
-    PairCheck { gray_nits, negative_out, print_in, outside_percent, ok: problems.is_empty(), problems }
+    PairCheck { gray_nits, negative_out, print_in, outside_percent, ok: problems.is_empty(), problems, dark }
 }
 
-/// A note if 18% gray lands far from a normal display level.
-fn gray_problem(gray_nits: f64, output: &OutputSpace) -> Option<String> {
+/// Does the file's name say the LUT makes night out of day?
+fn night_name(file: &str) -> bool {
+    let f = file.to_lowercase().replace([' ', '_', '-'], "");
+    ["d4n", "day4night", "dayfornight", "day2night", "daytonight"].iter().any(|w| f.contains(w))
+}
+
+/// What is wrong if 18% gray lands far from a normal display level, and a note if it is only dark.
+fn check_gray(gray_nits: f64, output: &OutputSpace, file: &str) -> (Vec<String>, Option<String>) {
     let peak = match output.transfer {
         crate::spaces::DisplayTransfer::Pq { .. } => 150.0,
         _ => output.peak_nits(),
     };
-    (!(GRAY_MIN_FRACTION * peak..=GRAY_MAX_FRACTION * peak).contains(&gray_nits)).then(|| {
+    if (GRAY_DARK_FRACTION * peak..GRAY_MIN_FRACTION * peak).contains(&gray_nits) {
+        let why = if night_name(file) {
+            "as a day-for-night LUT should"
+        } else {
+            "fine for a day-for-night LUT; if this isn't one, check the spaces and that the stages belong together"
+        };
+        return (Vec::new(), Some(format!("dark: 18% gray comes out at {gray_nits:.2} nits, {why}")));
+    }
+    let bad = (!(GRAY_MIN_FRACTION * peak..=GRAY_MAX_FRACTION * peak).contains(&gray_nits)).then(|| {
         format!(
             "18% gray comes out at {gray_nits:.2} nits (expected about {:.0}–{:.0}); the stages may not share \
              the same in-between encoding, or the input space is wrong",
             GRAY_MIN_FRACTION * peak,
             GRAY_MAX_FRACTION * peak
         )
-    })
+    });
+    (bad.into_iter().collect(), None)
 }
 
 /// The same check for a full LUT on its own (where its 18% gray lands).
 pub fn check_full(full: &Full, interp: Interpolation) -> PairCheck {
-    check_alone(&full.lut, &full.input, &full.output, interp)
+    check_alone(&full.lut, &full.input, &full.output, &full.file, interp)
 }
 
-fn check_alone(t: &dyn Transform, input: &InputSpace, output: &OutputSpace, interp: Interpolation) -> PairCheck {
+fn check_alone(t: &dyn Transform, input: &InputSpace, output: &OutputSpace, file: &str, interp: Interpolation) -> PairCheck {
     let gray = whites::D65.to_xyz() * 0.18;
     let code = input.encode(&(input.xyz_d65_to_rgb() * gray));
     let gray_nits = (output.rgb_to_xyz() * output.decode(&t.apply_rgb(&code, interp))).y;
-    let problems: Vec<String> = gray_problem(gray_nits, output).into_iter().collect();
-    PairCheck { gray_nits, negative_out: (0.0, 0.0), print_in: (0.0, 0.0), outside_percent: 0.0, ok: problems.is_empty(), problems }
+    let (problems, dark) = check_gray(gray_nits, output, file);
+    PairCheck { gray_nits, negative_out: (0.0, 0.0), print_in: (0.0, 0.0), outside_percent: 0.0, ok: problems.is_empty(), problems, dark }
 }
 
 /// The same check for a print on its own.
 pub fn check_print(print: &Print, interp: Interpolation) -> PairCheck {
-    check_alone(&FeedPrint { print: &print.lut, kind: print.feed.kind }, &print.feed.input(), &print.output, interp)
+    check_alone(&FeedPrint { print: &print.lut, kind: print.feed.kind }, &print.feed.input(), &print.output, &print.file, interp)
 }
 
 /// Options for [`run`].
@@ -278,6 +299,9 @@ pub fn run(
         if let Some(m) = &mut result {
             m.notes.extend(m.white.as_ref().and_then(|w| w.0.against_name(&name)));
         }
+        if let (Some(m), Some(d)) = (&mut result, &check.dark) {
+            m.notes.push(d.clone());
+        }
         if let (Some(m), Some(l)) = (&mut result, &print_input) {
             m.notes.push(format!("print matched on its own, fed {l}"));
         }
@@ -319,7 +343,7 @@ pub fn csv(results: &[PairResult]) -> String {
             q(&r.negative),
             q(&r.print),
             r.check.gray_nits,
-            if r.check.ok { "ok" } else { "mismatch" },
+            if !r.check.ok { "mismatch" } else if r.check.dark.is_some() { "dark" } else { "ok" },
             f(m.map(|m| m.stock.mean)),
             f(m.map(|m| m.best_preset.mean)),
             f(m.map(|m| m.fitted.mean)),
@@ -367,12 +391,29 @@ mod tests {
         )
     }
 
+    /// Day for night is dark, not mismatched (D75).
+    #[test]
+    fn dark_luts_are_noted_not_skipped() {
+        let out = OutputSpace::new(DisplayGamut::P3D65, DisplayTransfer::Gamma { gamma: 2.6 });
+        for nits in [0.2, 0.45, 2.9] {
+            let (problems, dark) = check_gray(nits, &out, "Look_D4N1_P3D65.cube");
+            assert!(problems.is_empty() && dark.unwrap().contains("as a day-for-night"), "{nits}");
+            assert!(check_gray(nits, &out, "Look_P3D65.cube").1.unwrap().contains("if this isn't one"), "{nits}");
+        }
+        for nits in [0.01, 60.0] {
+            let (problems, dark) = check_gray(nits, &out, "Look_D4N1_P3D65.cube");
+            assert!(problems.len() == 1 && dark.is_none(), "{nits}");
+        }
+        assert_eq!(check_gray(10.0, &out, "Look_D4N1_P3D65.cube"), (vec![], None));
+        assert!(night_name("My Day For Night.cube") && !night_name("DLook4-N_gn.cube"));
+    }
+
     #[test]
     fn checks_and_names_pairs() {
         let (n, p) = pair(1.0);
         let c = check_pair(&n, &p, Interpolation::Tetrahedral);
         assert!(c.ok, "{c:?}");
-        let (dark, p2) = pair(0.3);
+        let (dark, p2) = pair(0.0);
         let c2 = check_pair(&dark, &p2, Interpolation::Tetrahedral);
         assert!(!c2.ok && c2.problems[0].contains("18% gray"), "{c2:?}");
 
@@ -393,7 +434,7 @@ mod tests {
 
         // Mismatched pairs are skipped (not fitted) unless asked.
         let opts = BatchOptions::default();
-        let (dark, _) = pair(0.3);
+        let (dark, _) = pair(0.0);
         let r = run(&[dark], std::slice::from_ref(&p), &[], &opts, &cancel, |_, _, _| {});
         assert!(r[0].error.as_deref().unwrap().starts_with("skipped"));
 
